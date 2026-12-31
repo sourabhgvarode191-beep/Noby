@@ -118,8 +118,6 @@ void SerialCli::execLine(const char* line, const RobotSnapshot& snap, const NetS
     return;
   }
 
-  CommandMsg wake{}; wake.type = CMD_WAKE; sendCmd(wake);
-
   if (!strcmp(line, "status")) {
     const ClockSnapshot& c = snap.clk;
     Serial.printf("@@JSON@@{\"h12\":%u,\"min\":%u,\"sec\":%u,\"pm\":%u,\"day\":%u,\"mon\":%u,\"yr\":%u,\"wd\":%u,"
