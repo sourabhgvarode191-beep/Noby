@@ -43,6 +43,10 @@ static unsigned long gLastCtrlMs = 0;
 static unsigned long gLastOledMs = 0;
 static bool          gSleepPending = false;
 static bool          gNetStartInAp = false;
+static bool          gNetTaskStarted = false;
+static bool          gAlarmTouchActive = false;
+static bool          gAlarmTouchHandled = false;
+static uint32_t      gAlarmTouchStartMs = 0;
 
 // Autonomous idle tank roam (bounded strictly inside ~15-30 cm) + silent cute phrases
 static unsigned long gNextRoamMs = 0;
@@ -90,7 +94,7 @@ static void enterDeepSleepNow() {
   audioLed.setSleepLedsOff();
   oledUi.powerOffForSleep();
   bleCtrl.shutdownForSleep();
-  netCockpit.shutdownWifiForSleep();
+  if (gNetTaskStarted) netCockpit.shutdownWifiForSleep();
   rtcClock.savePersist();
 
   touchDsp.configureDeepSleepWakeup();
@@ -149,25 +153,47 @@ static void applyMenuAction(MenuActionId act, unsigned long now) {
 }
 
 static void handleGesture(const TouchGesture& g, unsigned long now) {
-  if (g.type == TG_PRESS || g.type == TG_RELEASE) {
-    if (g.type == TG_PRESS) {
-      if (g.plate < TOUCH_COUNT) {
-        Serial.printf("[TOUCH] press %s (GPIO %u) raw=%u base=%u\n",
-                      plateToName(g.plate), (unsigned)TOUCH_PINS[g.plate],
-                      (unsigned)touchDsp.getRaw(g.plate), (unsigned)touchDsp.getBase(g.plate));
+  if (g.type == TG_PRESS) {
+    if (g.plate < TOUCH_COUNT) {
+      Serial.printf("[TOUCH] press %s (GPIO %u) raw=%u base=%u\n",
+                    plateToName(g.plate), (unsigned)TOUCH_PINS[g.plate],
+                    (unsigned)touchDsp.getRaw(g.plate), (unsigned)touchDsp.getBase(g.plate));
+    }
+    markActive(now);
+    if (gConfig.pinkLedOnTouch) audioLed.pulsePink(240); // Pink LED on EVERY touch!
+    if (motion.isMicroActive()) motion.stopAll();
+    if (rtcClock.isAlarmRinging() && !gAlarmTouchActive) {
+      gAlarmTouchActive = true;
+      gAlarmTouchHandled = false;
+      gAlarmTouchStartMs = (uint32_t)now;
+    }
+    return;
+  }
+  if (g.type == TG_RELEASE) {
+    if (gAlarmTouchActive) {
+      if (!gAlarmTouchHandled && rtcClock.isAlarmRinging()) {
+        gAlarmTouchHandled = true;
+        touchDsp.clearPendingTaps();
+        if (g.holdMs >= TOUCH_BACK_HOLD_MS) {
+          rtcClock.stopAlarm();
+          audioLed.stopAlarmBuzzer();
+          oledUi.setPage(PAGE_CLOCK);
+          oledUi.showToast("Alarm Stopped", 1500);
+        } else {
+          rtcClock.snoozeAlarm(300);
+          audioLed.stopAlarmBuzzer();
+          oledUi.setPage(PAGE_CLOCK);
+          oledUi.showToast("Snoozed 5 min", 1500);
+        }
       }
-      markActive(now);
-      if (gConfig.pinkLedOnTouch) audioLed.pulsePink(240); // Pink LED on EVERY touch!
-      if (motion.isMicroActive()) motion.stopAll();
-      if (rtcClock.isAlarmRinging()) {
-        rtcClock.stopAlarm();
-        audioLed.stopAlarmBuzzer();
-        oledUi.setPage(PAGE_CLOCK);
-        oledUi.showToast("Alarm Stopped", 1500);
+      if (!touchDsp.anyActive()) {
+        gAlarmTouchActive = false;
+        gAlarmTouchHandled = false;
       }
     }
     return;
   }
+  if (gAlarmTouchActive) return; // Consume whole touch when dismissing/snoozing alarm
 
   markActive(now);
   OledPage page = oledUi.getPage();
@@ -520,9 +546,29 @@ void setup() {
   gNextRoamMs = now + 40000UL;
 
   if (gWakeReason == WAKE_ALARM_TIMER) {
-    rtcClock.triggerTestAlarm();
-    oledUi.setPage(PAGE_ALARM_RING);
-    audioLed.startAlarmBuzzer();
+    bool shouldResleep = false;
+    if (rtcClock.handleTimerWake(shouldResleep)) {
+      oledUi.setPage(PAGE_ALARM_RING);
+      audioLed.startAlarmBuzzer();
+    } else if (shouldResleep) {
+      int64_t nextS = rtcClock.secondsUntilNextAlarm();
+      if (nextS > 0 && nextS <= 5) {
+        delay((unsigned long)nextS * 1000UL);
+        if (rtcClock.handleTimerWake(shouldResleep)) {
+          oledUi.setPage(PAGE_ALARM_RING);
+          audioLed.startAlarmBuzzer();
+        } else {
+          enterDeepSleepNow();
+        }
+      } else {
+        Serial.printf("[ALM] Woke early (%llds left) — returning to sleep\n", (long long)nextS);
+        enterDeepSleepNow();
+      }
+    } else if (gNetStartInAp) {
+      oledUi.setPage(PAGE_SETUP_AP);
+    } else {
+      oledUi.setPage(gConfig.bootToEyes ? PAGE_FACE : PAGE_CLOCK);
+    }
   } else if (gNetStartInAp) {
     oledUi.setPage(PAGE_SETUP_AP);
   } else if (gConfig.bootToEyes) {
@@ -532,6 +578,7 @@ void setup() {
     oledUi.setWakeSplash(now + WAKE_CLOCK_SPLASH_MS);
   }
 
+  gNetTaskStarted = true;
   xTaskCreatePinnedToCore(netTask, "nettask", 8192, nullptr, 1, nullptr, 0);
 }
 
@@ -564,13 +611,28 @@ void loop() {
     TouchGesture g;
     while (touchDsp.popGesture(g)) handleGesture(g, now);
 
-    bool lapBuzzed = false, alarmTrig = false;
-    rtcClock.tick10ms(now, lapBuzzed, alarmTrig);
+    if (gAlarmTouchActive && !gAlarmTouchHandled && rtcClock.isAlarmRinging()
+        && elapsedMs((uint32_t)now, gAlarmTouchStartMs) >= TOUCH_BACK_HOLD_MS) {
+      gAlarmTouchHandled = true;
+      touchDsp.clearPendingTaps();
+      rtcClock.stopAlarm();
+      audioLed.stopAlarmBuzzer();
+      oledUi.setPage(PAGE_CLOCK);
+      oledUi.showToast("Alarm Stopped", 1500);
+    }
+
+    bool lapBuzzed = false, alarmTrig = false, alarmAutoStopped = false;
+    rtcClock.tick10ms(now, lapBuzzed, alarmTrig, &alarmAutoStopped);
     if (lapBuzzed) audioLed.pulseLap4ms();
     if (alarmTrig) {
       oledUi.setPage(PAGE_ALARM_RING);
       audioLed.startAlarmBuzzer();
       markActive(now);
+    }
+    if (alarmAutoStopped) {
+      audioLed.stopAlarmBuzzer();
+      if (oledUi.getPage() == PAGE_ALARM_RING) oledUi.setPage(PAGE_CLOCK);
+      oledUi.showToast("Alarm Timed Out", 1500);
     }
 
     motion.tick10ms(now);

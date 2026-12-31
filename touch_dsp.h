@@ -15,6 +15,7 @@ public:
   void tick10ms(unsigned long now);
 
   bool popGesture(TouchGesture& out);
+  void clearPendingTaps();
   bool isCalibrating() const { return _calActive; }
 
   bool     isActive(uint8_t i) const { return i < TOUCH_COUNT ? _active[i] : false; }

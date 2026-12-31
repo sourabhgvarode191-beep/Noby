@@ -538,8 +538,8 @@ void OledUi::drawAlarmRingPage(unsigned long now, const ClockSnapshot& clk) {
   _disp.print(tbuf);
 
   _disp.setTextSize(1);
-  _disp.setCursor(28, 49);
-  _disp.print("TAP TO STOP");
+  _disp.setCursor(4, 49);
+  _disp.print("TAP:SNOOZE HOLD:STOP");
 }
 
 void OledUi::drawMenuPage() {

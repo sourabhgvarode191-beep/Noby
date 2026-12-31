@@ -10,9 +10,9 @@
 
 class RtcClock {
 public:
-  void begin(const RobotConfig* cfg, const AlarmItem alarms[MAX_ALARMS]);
+  void begin(const RobotConfig* cfg, AlarmItem alarms[MAX_ALARMS]);
   void reloadAlarms(const AlarmItem alarms[MAX_ALARMS]);
-  void tick10ms(unsigned long now, bool& outLapBuzzed, bool& outAlarmTriggered);
+  void tick10ms(unsigned long now, bool& outLapBuzzed, bool& outAlarmTriggered, bool* outAlarmAutoStopped = nullptr);
 
   // Time & Drift-AI NTP calibration
   int64_t getNowEpoch() const;
@@ -24,7 +24,9 @@ public:
   // Alarms & deep-sleep timer wakeup
   bool    isAlarmRinging() const { return _alarmRinging; }
   void    stopAlarm();
+  void    snoozeAlarm(uint32_t seconds = 300);
   void    triggerTestAlarm();
+  bool    handleTimerWake(bool& outShouldResleep);
   int64_t secondsUntilNextAlarm() const;
   uint64_t getNextAlarmWakeUs() const; // 0 if no alarm enabled
 
@@ -59,11 +61,12 @@ private:
   };
 
   const RobotConfig* _cfg = nullptr;
-  AlarmItem _alarms[MAX_ALARMS];
+  AlarmItem* _alarms = nullptr;  // Points directly to single source of truth (gAlarms)
 
   bool     _alarmRinging = false;
   char     _alarmLabel[16] = {0};
   int64_t  _lastAlarmTriggerMin = -1;
+  uint32_t _alarmRingStartMs = 0;
 
   // Stopwatch
   bool          _swRunning = false;

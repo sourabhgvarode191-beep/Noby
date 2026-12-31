@@ -71,6 +71,11 @@ bool TouchDsp::popGesture(TouchGesture& out) {
   return true;
 }
 
+void TouchDsp::clearPendingTaps() {
+  memset(_tapCount, 0, sizeof(_tapCount));
+  memset(_tapDeadline, 0, sizeof(_tapDeadline));
+}
+
 void TouchDsp::tick10ms(unsigned long now) {
   _histPos = (_histPos + 1) % 3;
   for (uint8_t i = 0; i < TOUCH_COUNT; i++) {

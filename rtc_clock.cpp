@@ -19,6 +19,12 @@ RTC_DATA_ATTR static double   s_rtcScale     = 1.0;   // learned drift multiplie
 RTC_DATA_ATTR static uint32_t s_syncCount    = 0;
 RTC_DATA_ATTR static int32_t  s_lastErrMs    = 0;
 RTC_DATA_ATTR static bool     s_ntpSynced    = false;
+RTC_DATA_ATTR static bool     s_snoozeActive = false;
+RTC_DATA_ATTR static int64_t  s_snoozeEpoch  = 0;
+RTC_DATA_ATTR static char     s_snoozeLabel[16] = {0};
+
+static const uint32_t ALARM_AUTO_STOP_MS  = 60000UL;
+static const int64_t  ALARM_LATE_WINDOW_S = 180LL;
 
 static unsigned long s_awakeAnchorMs = 0;
 static int64_t       s_awakeAnchorEp = 0;
@@ -30,9 +36,9 @@ int64_t RtcClock::sysNowUs() const {
   return (int64_t)tv.tv_sec * 1000000LL + (int64_t)tv.tv_usec;
 }
 
-void RtcClock::begin(const RobotConfig* cfg, const AlarmItem alarms[MAX_ALARMS]) {
+void RtcClock::begin(const RobotConfig* cfg, AlarmItem alarms[MAX_ALARMS]) {
   _cfg = cfg;
-  reloadAlarms(alarms);
+  _alarms = alarms;
 
   if (s_rtcMagic != RTC_STATE_MAGIC) {
     // Cold boot / battery drop — restore learned drift & last saved clock from LittleFS
@@ -46,6 +52,9 @@ void RtcClock::begin(const RobotConfig* cfg, const AlarmItem alarms[MAX_ALARMS])
     s_syncCount    = 0;
     s_lastErrMs    = 0;
     s_ntpSynced    = false;
+    s_snoozeActive = false;
+    s_snoozeEpoch  = 0;
+    s_snoozeLabel[0] = '\0';
 
     ClockPersist cp;
     if (memoryFs.loadClockPersist(cp)) {
@@ -68,7 +77,9 @@ void RtcClock::begin(const RobotConfig* cfg, const AlarmItem alarms[MAX_ALARMS])
 }
 
 void RtcClock::reloadAlarms(const AlarmItem alarms[MAX_ALARMS]) {
-  memcpy(_alarms, alarms, sizeof(_alarms));
+  if (_alarms && alarms && alarms != _alarms) {
+    memcpy(_alarms, alarms, sizeof(AlarmItem) * MAX_ALARMS);
+  }
 }
 
 int64_t RtcClock::getNowEpoch() const {
@@ -185,6 +196,25 @@ void RtcClock::computeNextAlarm(int64_t localEpoch, bool& found, uint8_t& h12, u
   gmtime_r(&lt, &cur);
   int curSecOfDay = cur.tm_hour * 3600 + cur.tm_min * 60 + cur.tm_sec;
 
+  if (s_snoozeActive) {
+    int32_t tz = _cfg ? _cfg->tzOffsetSec : DEFAULT_TZ_OFFSET_S;
+    int64_t snzLocal = s_snoozeEpoch + tz;
+    int64_t delta = snzLocal - localEpoch;
+    if (delta > 0 && delta < secsOut) {
+      secsOut = delta;
+      found = true;
+      time_t slt = (time_t)snzLocal;
+      struct tm st;
+      gmtime_r(&slt, &st);
+      uint8_t h24 = (uint8_t)st.tm_hour;
+      pm = (h24 >= 12);
+      h12 = h24 % 12;
+      if (h12 == 0) h12 = 12;
+      min = (uint8_t)st.tm_min;
+    }
+  }
+
+  if (!_alarms) return;
   for (int i = 0; i < MAX_ALARMS; i++) {
     if (!_alarms[i].enabled) continue;
     int alarmSecOfDay = _alarms[i].hour24 * 3600 + _alarms[i].minute * 60;
@@ -219,13 +249,31 @@ int64_t RtcClock::secondsUntilNextAlarm() const {
 uint64_t RtcClock::getNextAlarmWakeUs() const {
   int64_t secs = secondsUntilNextAlarm();
   if (secs <= 0) return 0;
-  // Wake ~1s early so alarm triggers right on the minute
-  int64_t wakeS = (secs > 2) ? (secs - 1) : 1;
+  // Wake right on time (handleTimerWake re-checks real epoch and sleeps again if early)
+  int64_t wakeS = (secs > 2) ? (secs - 1) : secs;
   return (uint64_t)wakeS * 1000000ULL;
 }
 
 void RtcClock::checkAlarms(int64_t localEpoch) {
   if (_alarmRinging || localEpoch < 1700000000LL) return;
+
+  if (s_snoozeActive) {
+    int64_t nowUtc = getNowEpoch();
+    int64_t diff = nowUtc - s_snoozeEpoch;
+    if (diff >= 0 && diff <= ALARM_LATE_WINDOW_S) {
+      s_snoozeActive = false;
+      _alarmRinging = true;
+      _alarmRingStartMs = (uint32_t)millis();
+      _lastAlarmTriggerMin = localEpoch / 60LL;
+      strlcpy(_alarmLabel, s_snoozeLabel[0] ? s_snoozeLabel : "ALARM", sizeof(_alarmLabel));
+      _pendingAlarmTrig = true;
+      return;
+    } else if (diff > ALARM_LATE_WINDOW_S) {
+      s_snoozeActive = false;
+    }
+  }
+
+  if (!_alarms) return;
   int64_t minuteBucket = localEpoch / 60LL;
   if (minuteBucket == _lastAlarmTriggerMin) return;
 
@@ -236,8 +284,9 @@ void RtcClock::checkAlarms(int64_t localEpoch) {
   for (int i = 0; i < MAX_ALARMS; i++) {
     if (!_alarms[i].enabled) continue;
     bool dayOk = (_alarms[i].daysMask == 0) || ((_alarms[i].daysMask & (1 << cur.tm_wday)) != 0);
-    if (dayOk && cur.tm_hour == _alarms[i].hour24 && cur.tm_min == _alarms[i].minute && cur.tm_sec <= 5) {
+    if (dayOk && cur.tm_hour == _alarms[i].hour24 && cur.tm_min == _alarms[i].minute && cur.tm_sec <= 30) {
       _alarmRinging = true;
+      _alarmRingStartMs = (uint32_t)millis();
       _lastAlarmTriggerMin = minuteBucket;
       strlcpy(_alarmLabel, _alarms[i].label[0] ? _alarms[i].label : "ALARM", sizeof(_alarmLabel));
       _pendingAlarmTrig = true;
@@ -250,13 +299,87 @@ void RtcClock::checkAlarms(int64_t localEpoch) {
   }
 }
 
+bool RtcClock::handleTimerWake(bool& outShouldResleep) {
+  outShouldResleep = false;
+  int64_t nowUtc = getNowEpoch();
+  int32_t tz = _cfg ? _cfg->tzOffsetSec : DEFAULT_TZ_OFFSET_S;
+  int64_t localEp = nowUtc + tz;
+
+  if (localEp < 1700000000LL) {
+    return false;
+  }
+
+  // Check snooze first
+  if (s_snoozeActive) {
+    int64_t diff = nowUtc - s_snoozeEpoch;
+    if (diff >= 0 && diff <= ALARM_LATE_WINDOW_S) {
+      s_snoozeActive = false;
+      _alarmRinging = true;
+      _alarmRingStartMs = (uint32_t)millis();
+      _lastAlarmTriggerMin = localEp / 60LL;
+      strlcpy(_alarmLabel, s_snoozeLabel[0] ? s_snoozeLabel : "ALARM", sizeof(_alarmLabel));
+      _pendingAlarmTrig = true;
+      return true;
+    } else if (diff > ALARM_LATE_WINDOW_S) {
+      s_snoozeActive = false;
+    }
+  }
+
+  // Compare against real scheduled alarms (d = 0 today, d = -1 yesterday for midnight wrap)
+  if (_alarms) {
+    time_t lt = (time_t)localEp;
+    struct tm cur;
+    gmtime_r(&lt, &cur);
+    int curSecOfDay = cur.tm_hour * 3600 + cur.tm_min * 60 + cur.tm_sec;
+
+    for (int i = 0; i < MAX_ALARMS; i++) {
+      if (!_alarms[i].enabled) continue;
+      int alarmSecOfDay = _alarms[i].hour24 * 3600 + _alarms[i].minute * 60;
+      for (int d = 0; d >= -1; d--) {
+        int wday = (cur.tm_wday + d + 7) % 7;
+        bool dayOk = (_alarms[i].daysMask == 0) || ((_alarms[i].daysMask & (1 << wday)) != 0);
+        if (!dayOk) continue;
+        int64_t lateSec = (int64_t)(curSecOfDay - alarmSecOfDay) - (int64_t)d * 86400LL;
+        if (lateSec >= 0 && lateSec <= ALARM_LATE_WINDOW_S) {
+          _alarmRinging = true;
+          _alarmRingStartMs = (uint32_t)millis();
+          _lastAlarmTriggerMin = localEp / 60LL;
+          strlcpy(_alarmLabel, _alarms[i].label[0] ? _alarms[i].label : "ALARM", sizeof(_alarmLabel));
+          _pendingAlarmTrig = true;
+          if (_alarms[i].daysMask == 0) {
+            _alarms[i].enabled = false;
+            memoryFs.saveAlarms(_alarms);
+          }
+          return true;
+        }
+      }
+    }
+  }
+
+  // Not due yet: if an alarm is coming up soon (e.g. woke early due to RTC drift), sleep again!
+  int64_t nextSecs = secondsUntilNextAlarm();
+  if (nextSecs > 0) {
+    outShouldResleep = true;
+  }
+  return false;
+}
+
 void RtcClock::stopAlarm() {
   _alarmRinging = false;
   _cdFinished = false;
 }
 
+void RtcClock::snoozeAlarm(uint32_t seconds) {
+  _alarmRinging = false;
+  _cdFinished = false;
+  s_snoozeActive = true;
+  s_snoozeEpoch = getNowEpoch() + (int64_t)seconds;
+  strlcpy(s_snoozeLabel, _alarmLabel[0] ? _alarmLabel : "ALARM", sizeof(s_snoozeLabel));
+}
+
 void RtcClock::triggerTestAlarm() {
   _alarmRinging = true;
+  _alarmRingStartMs = (uint32_t)millis();
   strlcpy(_alarmLabel, "TEST ALARM", sizeof(_alarmLabel));
   _pendingAlarmTrig = true;
 }
@@ -332,11 +455,17 @@ void RtcClock::cdReset() {
   _cdRemainMs = _cdTotalMs;
 }
 
-void RtcClock::tick10ms(unsigned long now, bool& outLapBuzzed, bool& outAlarmTriggered) {
+void RtcClock::tick10ms(unsigned long now, bool& outLapBuzzed, bool& outAlarmTriggered, bool* outAlarmAutoStopped) {
   outLapBuzzed = _pendingLapBuzz;
   _pendingLapBuzz = false;
   outAlarmTriggered = _pendingAlarmTrig;
   _pendingAlarmTrig = false;
+  if (outAlarmAutoStopped) *outAlarmAutoStopped = false;
+
+  if (_alarmRinging && elapsedMs((uint32_t)now, _alarmRingStartMs) >= ALARM_AUTO_STOP_MS) {
+    stopAlarm();
+    if (outAlarmAutoStopped) *outAlarmAutoStopped = true;
+  }
 
   if (_swRunning) {
     uint32_t dt = elapsedMs((uint32_t)now, (uint32_t)_swLastTickMs);
@@ -355,6 +484,7 @@ void RtcClock::tick10ms(unsigned long now, bool& outLapBuzzed, bool& outAlarmTri
         _cdRunning = false;
         _cdFinished = true;
         _alarmRinging = true;
+        _alarmRingStartMs = (uint32_t)now;
         strlcpy(_alarmLabel, "TIMER DONE", sizeof(_alarmLabel));
         outAlarmTriggered = true;
       } else {
