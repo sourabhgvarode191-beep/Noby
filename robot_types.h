@@ -218,6 +218,7 @@ struct ClockSnapshot {
   uint16_t year;
   uint8_t  wday;
   bool     ntpSynced;
+  bool     timeValid;
   float    rtcScale;
   int32_t  lastErrMs;
   uint32_t syncCount;

@@ -14,16 +14,16 @@ enum MenuActionId : uint8_t {
   MA_GO_CLOCK,
   MA_GO_FACE,
   MA_GO_STOPWATCH,
-  MA_RESET_SW,
   MA_GO_COUNTDOWN,
-  MA_RESET_CD,
-  MA_GO_NET,
   MA_GO_ALARMS,
+  MA_GO_NET,
   MA_RUN_SPEEDTEST,
+  MA_RESET_SW,
+  MA_RESET_CD,
   MA_TOGGLE_ROAM,
   MA_BLUETOOTH_INFO,
-  MA_SLEEP_NOW,
   MA_FORCE_AP,
+  MA_SLEEP_NOW,
   MA_COUNT
 };
 
@@ -102,6 +102,8 @@ private:
   void drawMenuPage();
   void drawChordBar(const RobotSnapshot& snap);
   void drawToast(unsigned long now);
+  int _ox = 0;
+  int _oy = 0;
 };
 
 extern OledUi oledUi;

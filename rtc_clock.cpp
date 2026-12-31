@@ -20,6 +20,7 @@ RTC_DATA_ATTR static double   s_rtcScale             = 1.0; // learned DEEP-SLEE
 RTC_DATA_ATTR static uint32_t s_syncCount            = 0;
 RTC_DATA_ATTR static int32_t  s_lastErrMs            = 0;
 RTC_DATA_ATTR static bool     s_ntpSynced            = false;
+RTC_DATA_ATTR static bool     s_timeValid            = false;
 RTC_DATA_ATTR static bool     s_sleepValid           = false;
 RTC_DATA_ATTR static int64_t  s_sleepEnterSysUs      = 0;
 RTC_DATA_ATTR static int64_t  s_sleepEnterEpoch      = 0;
@@ -74,6 +75,7 @@ void RtcClock::begin(const RobotConfig* cfg, AlarmItem alarms[MAX_ALARMS]) {
     s_syncCount            = 0;
     s_lastErrMs            = 0;
     s_ntpSynced            = false;
+    s_timeValid            = false;
     s_sleepValid           = false;
     s_sleepEnterSysUs      = 0;
     s_sleepEnterEpoch      = 0;
@@ -156,6 +158,7 @@ void RtcClock::setEpochManual(int64_t utcEpoch) {
   s_anchorEpoch        = utcEpoch;
   s_lastMonoEp         = utcEpoch;
   s_hasAnchor          = true;
+  s_timeValid          = true;
   s_awakeAnchorTimerUs = timerNowUs();
   s_awakeAnchorEp      = utcEpoch;
   s_sleepRawUsSinceSync = 0;
@@ -221,6 +224,7 @@ void RtcClock::applyPendingNtpSync() {
   s_awakeSecSinceSync   = 0;
   s_hasAnchor           = true;
   s_ntpSynced           = true;
+  s_timeValid           = true;
   s_syncCount++;
   savePersist();
 }
@@ -651,6 +655,7 @@ void RtcClock::snapshot(ClockSnapshot& out) const {
   out.wday   = (uint8_t)t.tm_wday;
 
   out.ntpSynced  = s_ntpSynced;
+  out.timeValid  = s_timeValid;
   out.rtcScale   = (float)s_rtcScale;
   out.lastErrMs  = s_lastErrMs;
   out.syncCount  = s_syncCount;

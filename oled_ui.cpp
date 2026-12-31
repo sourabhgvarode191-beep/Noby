@@ -10,16 +10,16 @@ static const char* const MENU_LABELS[MA_COUNT - 1] = {
   "Clock",
   "Cat Eyes",
   "Stopwatch",
-  "Reset SW",
   "Countdown",
-  "Reset Timer",
-  "Network",
   "Alarms",
+  "Network",
   "Speed Test",
+  "Reset SW",
+  "Reset Timer",
   "Roam On/Off",
   "BT On/Off",
-  "Sleep Now",
-  "Setup AP"
+  "Setup AP",
+  "Sleep Now"
 };
 
 bool OledUi::begin(const RobotConfig* cfg) {
@@ -33,6 +33,7 @@ bool OledUi::begin(const RobotConfig* cfg) {
   }
   _off = false;
   _dimmed = false;
+  _disp.setTextWrap(false);
   _disp.ssd1306_command(SSD1306_DISPLAYON);
   applyContrast(_cfg ? _cfg->oledContrast : DEFAULT_OLED_CONTRAST);
   _disp.clearDisplay();
@@ -140,52 +141,68 @@ void OledUi::drawBellIcon(int x, int y) {
 }
 
 void OledUi::drawClockPage(unsigned long now, const ClockSnapshot& clk, const NetSummary& net) {
+  int ox = _ox, oy = _oy;
   char dateBuf[16];
-  RtcClock::formatDateShort(clk, dateBuf, sizeof(dateBuf));
+  if (clk.timeValid) RtcClock::formatDateShort(clk, dateBuf, sizeof(dateBuf));
+  else strlcpy(dateBuf, "TIME NOT SET", sizeof(dateBuf));
 
   // Header band (y=0..9)
   _disp.setTextSize(1);
   _disp.setTextColor(SSD1306_WHITE);
-  _disp.setCursor(2, 1);
+  _disp.setCursor(2 + ox, 1 + oy);
   _disp.print(dateBuf);
 
-  // Sync badge + Alarm bell + Wi-Fi bars on right
-  if (clk.hasNextAlarm) drawBellIcon(92, 1);
-  _disp.setCursor(103, 1);
-  _disp.print(clk.ntpSynced ? "N" : "R");
-  drawSignalBars(113, 1, net.staConnected, net.rssi);
+  // Clear sync mark + Alarm bell + Wi-Fi bars on right
+  if (clk.hasNextAlarm && clk.timeValid) drawBellIcon(86 + ox, 1 + oy);
+  _disp.setCursor(97 + ox, 1 + oy);
+  if (!clk.timeValid)    _disp.print("!");
+  else if (clk.ntpSynced) {
+    // Crisp checkmark icon for NTP-synced time
+    _disp.drawLine(97 + ox, 5 + oy, 99 + ox, 7 + oy, SSD1306_WHITE);
+    _disp.drawLine(99 + ox, 7 + oy, 103 + ox, 2 + oy, SSD1306_WHITE);
+  } else {
+    _disp.print("~"); // Unsynced / RTC estimate
+  }
+  drawSignalBars(113 + ox, 1 + oy, net.staConnected, net.rssi);
 
   // Subtle hairline
-  _disp.drawFastHLine(2, 12, 124, SSD1306_WHITE);
+  _disp.drawFastHLine(2 + ox, 12 + oy, 124, SSD1306_WHITE);
 
-  // Hero 12-hour clock (y=20..44) — ZERO overlap
+  // Hero 12-hour clock (y=20..44) — show "--:--" if time not set after power loss
   bool colonOn = ((now / 500UL) % 2) == 0;
   char hm[8];
-  snprintf(hm, sizeof(hm), "%2d%c%02d", clk.hour12, colonOn ? ':' : ' ', clk.minute);
+  if (clk.timeValid) {
+    snprintf(hm, sizeof(hm), "%2d%c%02d", clk.hour12, colonOn ? ':' : ' ', clk.minute);
+  } else {
+    snprintf(hm, sizeof(hm), "--%c--", colonOn ? ':' : ' ');
+  }
 
   _disp.setTextSize(3);
-  _disp.setCursor(4, 20);
+  _disp.setCursor(4 + ox, 20 + oy);
   _disp.print(hm);
 
   // Right stack: :SS over [AM]/[PM] pill
   _disp.setTextSize(1);
-  _disp.setCursor(101, 20);
-  _disp.printf(":%02d", clk.second);
+  _disp.setCursor(101 + ox, 20 + oy);
+  if (clk.timeValid) _disp.printf(":%02d", clk.second);
+  else _disp.print(":--");
 
-  _disp.drawRoundRect(98, 33, 26, 11, 2, SSD1306_WHITE);
-  _disp.setCursor(105, 35);
-  _disp.print(clk.isPm ? "PM" : "AM");
+  _disp.drawRoundRect(98 + ox, 33 + oy, 26, 11, 2, SSD1306_WHITE);
+  _disp.setCursor(105 + ox, 35 + oy);
+  _disp.print(clk.timeValid ? (clk.isPm ? "PM" : "AM") : "--");
 
   // Wake splash progress bar OR clean footer line (y=49..62)
   uint8_t splashPct = getWakeSplashPct(now);
   if (splashPct > 0) {
-    _disp.drawRoundRect(8, 52, 112, 6, 2, SSD1306_WHITE);
+    _disp.drawRoundRect(8 + ox, 52 + oy, 112, 6, 2, SSD1306_WHITE);
     int fw = (108 * splashPct) / 100;
-    if (fw > 0) _disp.fillRect(10, 54, fw, 2, SSD1306_WHITE);
+    if (fw > 0) _disp.fillRect(10 + ox, 54 + oy, fw, 2, SSD1306_WHITE);
   } else {
-    _disp.drawFastHLine(2, 49, 124, SSD1306_WHITE);
-    _disp.setCursor(2, 54);
-    if (clk.hasNextAlarm) {
+    _disp.drawFastHLine(2 + ox, 49 + oy, 124, SSD1306_WHITE);
+    _disp.setCursor(2 + ox, 54 + oy);
+    if (!clk.timeValid) {
+      _disp.print(net.staConnected ? "Syncing NTP..." : "Connect WiFi/USB");
+    } else if (clk.hasNextAlarm) {
       _disp.printf("AL %d:%02d%s", clk.nextAlarmH12, clk.nextAlarmMin, clk.nextAlarmPm ? "P" : "A");
     } else if (net.staConnected) {
       _disp.print(net.staIp);
@@ -195,10 +212,10 @@ void OledUi::drawClockPage(unsigned long now, const ClockSnapshot& clk, const Ne
       _disp.print("NO WIFI");
     }
     if (clk.swRunning) {
-      _disp.setCursor(98, 54);
+      _disp.setCursor(98 + ox, 54 + oy);
       _disp.print("SW*");
     } else if (clk.cdRunning) {
-      _disp.setCursor(98, 54);
+      _disp.setCursor(98 + ox, 54 + oy);
       _disp.print("CD*");
     }
   }
@@ -487,44 +504,56 @@ void OledUi::drawNetPage(const NetSummary& net) {
   }
 }
 
+static void formatDaysCompact(uint8_t mask, char out[8]) {
+  if (mask == 0x7F) { strlcpy(out, "DAILY", 8); return; }
+  if (mask == 0)    { strlcpy(out, "ONCE", 8);  return; }
+  if (mask == 0x3E) { strlcpy(out, "WKDY", 8);  return; }
+  static const char DCH[7] = { 'S', 'M', 'T', 'W', 'T', 'F', 'S' };
+  for (int d = 0; d < 7; d++) out[d] = (mask & (1 << d)) ? DCH[d] : '-';
+  out[7] = '\0';
+}
+
 void OledUi::drawAlarmsPage(const AlarmItem alarms[MAX_ALARMS]) {
+  int ox = _ox, oy = _oy;
   _disp.setTextSize(1);
   _disp.setTextColor(SSD1306_WHITE);
-  _disp.setCursor(2, 1);
-  _disp.print("ALARMS (12H)");
-  _disp.drawFastHLine(2, 12, 124, SSD1306_WHITE);
+  _disp.setCursor(2 + ox, 1 + oy);
+  _disp.print("ALARMS (4x12H)");
+  _disp.drawFastHLine(2 + ox, 10 + oy, 124, SSD1306_WHITE);
 
-  for (int i = 0; i < 3; i++) {
+  for (int i = 0; i < MAX_ALARMS; i++) {
     uint8_t h24 = alarms[i].hour24;
     bool pm = (h24 >= 12);
     uint8_t h12 = h24 % 12;
     if (h12 == 0) h12 = 12;
-    _disp.setCursor(2, 17 + i * 16);
-    _disp.printf("%s %2d:%02d %s  %s",
-                 alarms[i].enabled ? "[ON]" : "[--]",
-                 h12, alarms[i].minute, pm ? "PM" : "AM",
-                 alarms[i].enabled ? "" : "");
+    char dstr[8];
+    formatDaysCompact(alarms[i].daysMask, dstr);
+    _disp.setCursor(2 + ox, 13 + i * 13 + oy);
+    _disp.printf("%c%d %2d:%02d%c %-7s",
+                 alarms[i].enabled ? '+' : '-',
+                 i + 1, h12, alarms[i].minute, pm ? 'P' : 'A', dstr);
   }
 }
 
 void OledUi::drawSetupApPage(const NetSummary& net) {
+  int ox = _ox, oy = _oy;
   _disp.setTextSize(1);
   _disp.setTextColor(SSD1306_WHITE);
-  _disp.setCursor(2, 1);
+  _disp.setCursor(2 + ox, 1 + oy);
   _disp.print(net.apMode ? "AP READY  CH6" : "AP STARTING...");
-  _disp.drawFastHLine(2, 11, 124, SSD1306_WHITE);
+  _disp.drawFastHLine(2 + ox, 11 + oy, 124, SSD1306_WHITE);
   char buf[22];
   snprintf(buf, sizeof(buf), "WiFi:%.15s", _cfg ? _cfg->apSsid : DEFAULT_AP_SSID);
-  _disp.setCursor(2, 15);
+  _disp.setCursor(2 + ox, 15 + oy);
   _disp.print(buf);
   snprintf(buf, sizeof(buf), "Pass:%.15s", _cfg ? _cfg->apPass : "");
-  _disp.setCursor(2, 27);
+  _disp.setCursor(2 + ox, 27 + oy);
   _disp.print(buf);
   snprintf(buf, sizeof(buf), "PIN: %s", _cfg ? _cfg->authPin : "------");
-  _disp.setCursor(2, 39);
+  _disp.setCursor(2 + ox, 39 + oy);
   _disp.print(buf);
   snprintf(buf, sizeof(buf), "http://%s", net.apIp[0] ? net.apIp : "192.168.4.1");
-  _disp.setCursor(2, 52);
+  _disp.setCursor(2 + ox, 52 + oy);
   _disp.print(buf);
 }
 
@@ -651,6 +680,9 @@ void OledUi::tick(unsigned long now, const RobotSnapshot& snap, const NetSummary
       _toastActive = false;
     }
   }
+
+  _ox = (int)((now / 30000UL) % 3) - 1;
+  _oy = (int)((now / 90000UL) % 3) - 1;
 
   _disp.clearDisplay();
   switch (_page) {

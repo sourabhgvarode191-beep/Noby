@@ -43,6 +43,7 @@ static unsigned long gLastCtrlMs = 0;
 static unsigned long gLastOledMs = 0;
 static bool          gSleepPending = false;
 static bool          gNetStartInAp = false;
+static bool          gWakeSplashArmed = false;
 static bool          gNetTaskStarted = false;
 static bool          gAlarmTouchActive = false;
 static bool          gAlarmTouchHandled = false;
@@ -619,6 +620,7 @@ void setup() {
   } else {
     oledUi.setPage(PAGE_CLOCK);
     oledUi.setWakeSplash(now + WAKE_CLOCK_SPLASH_MS);
+    gWakeSplashArmed = true;
   }
 
   gNetTaskStarted = true;
@@ -682,15 +684,24 @@ void loop() {
     audioLed.tick10ms(now);
   }
 
-  if (oledUi.getPage() == PAGE_CLOCK && !oledUi.isWakeSplashActive(now)) {
-    static bool splashDone = false;
-    if (!splashDone && gWakeReason != WAKE_ALARM_TIMER && !gNetStartInAp) {
-      splashDone = true;
-      oledUi.setPage(PAGE_FACE);
-    }
+  if (gWakeSplashArmed && oledUi.getPage() == PAGE_CLOCK && !oledUi.isWakeSplashActive(now)) {
+    gWakeSplashArmed = false;
+    oledUi.setPage(PAGE_FACE);
+  }
+
+  // Auto-close OLED menu after 15 s idle
+  if (oledUi.isMenuActive() && elapsedMs((uint32_t)now, (uint32_t)gLastActivityMs) >= 15000UL) {
+    oledUi.exitMenu();
+    gPendingConfirmAct = MA_NONE;
   }
 
   tickAutoRoam(now, curNet);
+
+  // Burn-in protection: dim static/idle OLED after 60 s even when sleepTimeoutSec == 0
+  if (elapsedMs((uint32_t)now, (uint32_t)gLastActivityMs) >= 60000UL
+      && !rtcClock.isAlarmRinging() && !motion.isManualDriving()) {
+    oledUi.setDimmed(true);
+  }
 
   if (gConfig.sleepTimeoutSec > 0
       && !rtcClock.isAlarmRinging()
