@@ -56,7 +56,8 @@ static int wsGetInt(const char* s, const char* key, int defVal) {
 }
 
 // ---- RFC 6455 helpers ----
-static void wsSendText(WiFiClient& c, const String& payload) {
+static bool wsSendText(WiFiClient& c, const String& payload) {
+  if (!c.connected()) return false;
   size_t len = payload.length();
   uint8_t hdr[4];
   size_t hlen = 0;
@@ -69,9 +70,11 @@ static void wsSendText(WiFiClient& c, const String& payload) {
     hdr[2] = (uint8_t)(len >> 8);
     hdr[3] = (uint8_t)(len & 0xFF);
     hlen = 4;
-  } else return;
-  c.write(hdr, hlen);
-  c.write((const uint8_t*)payload.c_str(), len);
+  } else return false;
+  c.setTimeout(150);
+  if (c.write(hdr, hlen) != hlen) { c.stop(); return false; }
+  if (c.write((const uint8_t*)payload.c_str(), len) != len) { c.stop(); return false; }
+  return true;
 }
 
 static bool isAllowedWsOrigin(const String& origin) {
@@ -146,6 +149,7 @@ static int wsReadTextFrame(WiFiClient& c, char* out, size_t maxLen) {
     if (c.available() < 2) return -1;
     len = ((uint32_t)c.read() << 8) | (uint32_t)c.read();
   } else if (len == 127) return -1;
+  if (len > 4096) return -1; // Reject absurd frames immediately and drop client
   uint8_t mask[4] = {0};
   if (masked) {
     unsigned long dl = millis() + 40;
@@ -153,18 +157,36 @@ static int wsReadTextFrame(WiFiClient& c, char* out, size_t maxLen) {
     if (c.available() < 4) return -1;
     c.read(mask, 4);
   }
-  if (len >= maxLen) len = maxLen - 1;
+  bool oversized = (len >= maxLen);
+  size_t keep = oversized ? 0 : len;
   size_t got = 0;
-  unsigned long dl = millis() + 80;
-  while (got < len && !timeReached((uint32_t)millis(), (uint32_t)dl)) {
+  unsigned long dl = millis() + 120;
+  while (got < len) {
+    if (timeReached((uint32_t)millis(), (uint32_t)dl)) return -1;
     if (c.available()) {
       uint8_t ch = (uint8_t)c.read();
       if (masked) ch ^= mask[got % 4];
-      out[got++] = (char)ch;
+      if (got < keep) out[got] = (char)ch;
+      got++;
     } else delay(1);
   }
-  out[got] = '\0';
-  return (opcode == 0x1) ? (int)got : 0;
+  if (oversized) {
+    out[0] = '\0';
+    return 0; // Drained cleanly so subsequent frames stay synchronized
+  }
+  out[keep] = '\0';
+  if (opcode == 0x9) {
+    // Reply to WebSocket PING with PONG
+    if (keep <= 125) {
+      uint8_t phdr[2] = { 0x8A, (uint8_t)keep };
+      c.setTimeout(100);
+      c.write(phdr, 2);
+      if (keep > 0) c.write((const uint8_t*)out, keep);
+    }
+    return 0;
+  }
+  if (opcode == 0xA) return 0; // PONG
+  return (opcode == 0x1) ? (int)keep : 0;
 }
 
 void NetCockpit::begin(RobotConfig* cfg, AlarmItem alarms[MAX_ALARMS], WifiProfile wifiList[], int* wifiCount, QueueHandle_t cmdQueue, bool startInApMode) {
@@ -722,17 +744,31 @@ void NetCockpit::setupRoutes() {
   httpServer.on("/api/restore", HTTP_POST, [this]() {
     touchActivity();
     if (!isAuthorizedHttp()) return;
-    if (!httpServer.hasArg("plain")) { httpServer.send(400, "text/plain", "Bad body"); return; }
+    if (!httpServer.hasArg("plain")) { httpServer.send(400, "application/json", "{\"ok\":false,\"error\":\"bad body\"}"); return; }
     String body = httpServer.arg("plain");
+    if (!MemoryFs::isValidJson(body.c_str())) {
+      httpServer.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid json\"}");
+      return;
+    }
     memoryFs.applyConfigJson(body, *_cfg);
     memoryFs.saveConfig(*_cfg);
     if (body.indexOf("\"hour24\"") >= 0) {
-      memoryFs.applyAlarmsJson(body, _alarms);
+      const char* ap = strstr(body.c_str(), "\"alarms\"");
+      String alSlice = ap ? String(ap) : body;
+      memoryFs.applyAlarmsJson(alSlice, _alarms);
       memoryFs.saveAlarms(_alarms);
       CommandMsg am{}; am.type = CMD_ALARM_SAVE; sendCmd(am);
     }
+    const char* wp = strstr(body.c_str(), "\"wifi\"");
+    if (wp && _wifiList && _wifiCount) {
+      static WifiProfile tmpWifi[MAX_WIFI_PROFILES];
+      int newCnt = memoryFs.applyWifiJson(String(wp), _wifiList, *_wifiCount, tmpWifi, MAX_WIFI_PROFILES);
+      memcpy(_wifiList, tmpWifi, sizeof(WifiProfile) * MAX_WIFI_PROFILES);
+      *_wifiCount = newCnt;
+      memoryFs.saveWifiList(_wifiList, *_wifiCount);
+    }
     CommandMsg m{}; m.type = CMD_APPLY_CONFIG; sendCmd(m);
-    httpServer.send(200, "application/json", "{\"ok\":true}");
+    httpServer.send(200, "application/json", "{\"ok\":true,\"note\":\"Wi-Fi passwords are not stored in backups\"}");
   });
 }
 
@@ -785,6 +821,15 @@ void NetCockpit::tick(unsigned long now, const RobotSnapshot& snap) {
       if (elapsedMs((uint32_t)now, (uint32_t)lastReconnMs) >= 15000UL) {
         lastReconnMs = now;
         Serial.println("[NET] STA lost — retrying strongest saved Wi-Fi...");
+        connectBestSavedWifi();
+      }
+    } else if (_apMode && WiFi.softAPgetStationNum() == 0
+               && _wifiList && _wifiCount && memoryFs.hasSavedWifi(_wifiList, *_wifiCount)) {
+      // Retry saved networks every 3 min when nobody is connected to Setup AP
+      static unsigned long lastApRetryMs = 0;
+      if (elapsedMs((uint32_t)now, (uint32_t)lastApRetryMs) >= 180000UL) {
+        lastApRetryMs = now;
+        Serial.println("[NET] AP idle — retrying saved Wi-Fi networks...");
         connectBestSavedWifi();
       }
     }
