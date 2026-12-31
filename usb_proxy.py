@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 usb_proxy.py — Network-free Localhost Web Cockpit Bridge over USB (/dev/ttyUSB0)
-Serves the exact NobyOS 3.0 Web UI at http://127.0.0.1:8080/ with zero Wi-Fi/AP needed.
+Serves the exact NobyOS 3.4.0 Web UI at http://127.0.0.1:8080/ with zero Wi-Fi/AP needed.
 """
 import hmac, json, os, re, secrets, select, sys, termios, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -325,6 +325,6 @@ if __name__ == "__main__":
     # Push exact laptop UTC epoch on startup so offline clock is immediately accurate
     time.sleep(0.3)
     BRIDGE.query(f"set_time {int(time.time())}", timeout=1.5)
-    print(f"[USB-PROXY] NobyOS 3.0 Cockpit live at http://127.0.0.1:{BIND_PORT}/ (via {PORT_DEV})", flush=True)
+    print(f"[USB-PROXY] NobyOS 3.4.0 Cockpit live at http://127.0.0.1:{BIND_PORT}/ (via {PORT_DEV})", flush=True)
     srv = ThreadingHTTPServer(("127.0.0.1", BIND_PORT), Handler)
     srv.serve_forever()

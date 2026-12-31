@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-//  NobyOS 3.2 — Core Data Types, Enums, Config, Commands & Snapshot
+//  NobyOS 3.4.0 — Core Data Types, Enums, Config, Commands & Snapshot
 // ============================================================================
 
 #include "config.h"

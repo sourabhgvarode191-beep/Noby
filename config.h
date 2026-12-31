@@ -1,8 +1,8 @@
 #pragma once
 
 // ============================================================================
-//  NobyOS 3.2 — Global Hardware Pinout & System Configuration
-//  Target: ESP32-D0WD-V3 (ESP32 Dev Module, min_spiffs partition)
+//  NobyOS 3.4.0 — Global Hardware Pinout & System Configuration
+//  Target: ESP32-D0WD-V3 (ESP32 Dev Module, huge_app partition)
 // ============================================================================
 
 #include <Arduino.h>

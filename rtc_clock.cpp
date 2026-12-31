@@ -6,6 +6,10 @@
 #include <esp_timer.h>
 #include <string.h>
 #include <math.h>
+#ifdef ESP32
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#endif
 
 RtcClock rtcClock;
 
@@ -45,6 +49,28 @@ static volatile uint32_t s_cbSeq          = 0;
 static volatile int64_t  s_cbEpoch        = 0;
 static volatile int64_t  s_cbTimerUs      = 0;
 
+#ifdef ESP32
+// Cross-core guard for RTC anchor/persist state (Core 0 SNTP/manual setters vs
+// Core 1 tick10ms). Recursive mutex (not a portMUX spinlock) so it is safe to
+// hold across memoryFs.saveClockPersist()/LittleFS and nested savePersist()
+// calls from applyPendingNtpSync()/setEpochManual().
+static SemaphoreHandle_t s_clockMutex = nullptr;
+
+static SemaphoreHandle_t clockMutex() {
+  return s_clockMutex;
+}
+
+struct ClockLock {
+  ClockLock() : _m(clockMutex()) { if (_m) xSemaphoreTakeRecursive(_m, portMAX_DELAY); }
+  ~ClockLock() { if (_m) xSemaphoreGiveRecursive(_m); }
+  ClockLock(const ClockLock&) = delete;
+  ClockLock& operator=(const ClockLock&) = delete;
+  SemaphoreHandle_t _m;
+};
+#else
+struct ClockLock {};
+#endif
+
 static void nobySntpNotifyCb(struct timeval* tv) {
   if (!tv || tv->tv_sec <= 1700000000) return;
   rtcClock.onNtpSyncTime((int64_t)tv->tv_sec, esp_timer_get_time());
@@ -61,6 +87,9 @@ int64_t RtcClock::timerNowUs() const {
 }
 
 void RtcClock::begin(const RobotConfig* cfg, AlarmItem alarms[MAX_ALARMS]) {
+#ifdef ESP32
+  if (!s_clockMutex) s_clockMutex = xSemaphoreCreateRecursiveMutex();
+#endif
   _cfg = cfg;
   _alarms = alarms;
 
@@ -155,6 +184,7 @@ int64_t RtcClock::getNowEpoch() const {
 
 void RtcClock::setEpochManual(int64_t utcEpoch) {
   if (utcEpoch < 1700000000LL) return;
+  ClockLock lock;
   s_anchorEpoch        = utcEpoch;
   s_lastMonoEp         = utcEpoch;
   s_hasAnchor          = true;
@@ -192,6 +222,7 @@ void RtcClock::applyPendingNtpSync() {
   portEXIT_CRITICAL(&s_ntpMux);
   if (!pending || ntpEpoch <= 1700000000LL) return;
 
+  ClockLock lock;  // Recursive: savePersist() below re-takes it on this task.
   // Compute prediction at callback instant using XTAL awake anchor (not affected by settimeofday)
   int64_t dtSinceAnchorUs = cbTimerUs - s_awakeAnchorTimerUs;
   int64_t predAtCb = s_awakeAnchorEp + (dtSinceAnchorUs > 0 ? (dtSinceAnchorUs / 1000000LL) : 0LL);
@@ -260,6 +291,7 @@ bool RtcClock::syncFromNtp(const char* server) {
 }
 
 void RtcClock::savePersist() {
+  ClockLock lock;  // Held across saveClockPersist() (recursive mutex, not a spinlock).
   int64_t curEp = getNowEpoch();
   s_lastMonoEp = curEp;
   ClockPersist cp;
@@ -623,8 +655,8 @@ void RtcClock::tick10ms(unsigned long now, bool& outLapBuzzed, bool& outAlarmTri
     checkAlarms(getNowEpoch() + tz);
   }
 
-  // Keep awake clock anchor refreshed & persisted every 30s so power drops never lose minutes
-  if (elapsedMs((uint32_t)now, (uint32_t)s_lastSaveMs) >= 30000UL) {
+  // Keep awake clock anchor refreshed & persisted every 10 min (before-sleep and post-sync saves cover shorter gaps)
+  if (elapsedMs((uint32_t)now, (uint32_t)s_lastSaveMs) >= 600000UL) {
     s_lastSaveMs = now;
     int64_t cur = getNowEpoch();
     if (cur > 1700000000LL) {

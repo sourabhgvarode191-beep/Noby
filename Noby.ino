@@ -1,6 +1,6 @@
 /*
  * ============================================================================
- *  NobyOS 3.2 — Apple-Style Cockpit, Multi-Wi-Fi, Live Graphs & Cute Tank Bot
+ *  NobyOS 3.4.0 — Apple-Style Cockpit, Multi-Wi-Fi, Live Graphs & Cute Tank Bot
  *
  *  Verified Touch Plates (touch_pins.txt; L<->R actions flipped):
  *    Cheek : GPIO 33 (T8) -> Cheek  |  Head  : GPIO 4  (T0) -> Head

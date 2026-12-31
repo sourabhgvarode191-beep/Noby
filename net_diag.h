@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-//  NobyOS 3.2 — Async ICMP Ping, RAM-Only History Graphs & Speed Test Engine
+//  NobyOS 3.4.0 — Async ICMP Ping, RAM-Only History Graphs & Speed Test Engine
 //  NOTE: Speed/ping history lives strictly in RAM (never saved to flash).
 // ============================================================================
 

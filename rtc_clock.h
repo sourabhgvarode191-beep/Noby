@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-//  NobyOS 3.0 — 12h AM/PM RTC Clock, Drift-Learning AI, Alarms & Timers
+//  NobyOS 3.4.0 — 12h AM/PM RTC Clock, Drift-Learning AI, Alarms & Timers
 // ============================================================================
 
 #include "robot_types.h"

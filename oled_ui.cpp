@@ -38,6 +38,8 @@ bool OledUi::begin(const RobotConfig* cfg) {
   applyContrast(_cfg ? _cfg->oledContrast : DEFAULT_OLED_CONTRAST);
   _disp.clearDisplay();
   _disp.display();
+  memcpy(_prevBuf, _disp.getBuffer(), sizeof(_prevBuf));
+  _prevBufValid = true;
   _nextBlink = millis() + 2500;
   _nextWander = millis() + 1800;
   _fpsWinMs = millis();
@@ -63,7 +65,16 @@ void OledUi::powerOffForSleep() {
   _off = true;
   _disp.clearDisplay();
   _disp.display();
+  _prevBufValid = false;
   _disp.ssd1306_command(SSD1306_DISPLAYOFF);
+}
+
+void OledUi::flushIfDirty() {
+  if (!_prevBufValid || memcmp(_disp.getBuffer(), _prevBuf, sizeof(_prevBuf)) != 0) {
+    memcpy(_prevBuf, _disp.getBuffer(), sizeof(_prevBuf));
+    _prevBufValid = true;
+    _disp.display();
+  }
 }
 
 void OledUi::setPage(OledPage p) {
@@ -674,7 +685,7 @@ void OledUi::tick(unsigned long now, const RobotSnapshot& snap, const NetSummary
   if (_page != PAGE_ALARM_RING && _toastActive && !snap.chordActive) {
     if (!timeReached((uint32_t)now, (uint32_t)_toastUntil)) {
       drawToast(now);
-      _disp.display();
+      flushIfDirty();
       return;
     } else {
       _toastActive = false;
@@ -700,7 +711,7 @@ void OledUi::tick(unsigned long now, const RobotSnapshot& snap, const NetSummary
   if (_page != PAGE_ALARM_RING) {
     drawChordBar(snap);
   }
-  _disp.display();
+  flushIfDirty();
 
   _frames++;
   if (elapsedMs((uint32_t)now, (uint32_t)_fpsWinMs) >= 1000UL) {

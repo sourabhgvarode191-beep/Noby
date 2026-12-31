@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-//  NobyOS 3.2 — Apple-Style Frosted-Glass Bento Cockpit (100% Offline PROGMEM)
+//  NobyOS 3.4.0 — Apple-Style Frosted-Glass Bento Cockpit (100% Offline PROGMEM)
 // ============================================================================
 
 #include <Arduino.h>

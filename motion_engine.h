@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-//  NobyOS 3.0 — Slew-Limited TB6612 Motor Physics & Safety Controller
+//  NobyOS 3.4.0 — Slew-Limited TB6612 Motor Physics & Safety Controller
 // ============================================================================
 
 #include "robot_types.h"

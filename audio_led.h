@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-//  NobyOS 3.0 — Silent-by-Default Audio (4ms Lap Pulse + Alarm) & LED PWM
+//  NobyOS 3.4.0 — Silent-by-Default Audio (4ms Lap Pulse + Alarm) & LED PWM
 // ============================================================================
 
 #include "robot_types.h"

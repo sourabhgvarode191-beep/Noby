@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-//  NobyOS 3.0 — Crisp Non-Overlapping SSD1306 UI (30–60 cm Readable)
+//  NobyOS 3.4.0 — Crisp Non-Overlapping SSD1306 UI (30–60 cm Readable)
 // ============================================================================
 
 #include "robot_types.h"
@@ -89,6 +89,11 @@ private:
   uint16_t _frames = 0;
   unsigned long _fpsWinMs = 0;
 
+  // Dirty-frame buffer cache (skip redundant I2C transfers)
+  uint8_t _prevBuf[SCREEN_WIDTH * SCREEN_HEIGHT / 8];
+  bool _prevBufValid = false;
+
+  void flushIfDirty();
   void drawSignalBars(int x, int y, bool connected, int8_t rssi);
   void drawBellIcon(int x, int y);
   void drawClockPage(unsigned long now, const ClockSnapshot& clk, const NetSummary& net);

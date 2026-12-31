@@ -8,6 +8,28 @@
 
 MemoryFs memoryFs;
 
+void MemoryFs::lock() {
+#ifdef ESP32
+  if (_fsMutex) xSemaphoreTakeRecursive(_fsMutex, portMAX_DELAY);
+#endif
+}
+
+void MemoryFs::unlock() {
+#ifdef ESP32
+  if (_fsMutex) xSemaphoreGiveRecursive(_fsMutex);
+#endif
+}
+
+namespace {
+struct FsLock {
+  explicit FsLock(MemoryFs& fs) : _fs(fs) { _fs.lock(); }
+  ~FsLock() { _fs.unlock(); }
+  FsLock(const FsLock&) = delete;
+  FsLock& operator=(const FsLock&) = delete;
+  MemoryFs& _fs;
+};
+}  // namespace
+
 static const char* findKeyVal(const char* json, const char* key) {
   char pat[40];
   snprintf(pat, sizeof(pat), "\"%s\"", key);
@@ -245,12 +267,17 @@ String MemoryFs::jsonEscape(const char* s) {
 }
 
 bool MemoryFs::begin() {
+#ifdef ESP32
+  if (!_fsMutex) _fsMutex = xSemaphoreCreateRecursiveMutex();
+#endif
+  FsLock guard(*this);
   _mounted = LittleFS.begin(true);
   if (!_mounted) Serial.println("[FS] ERROR: LittleFS mount failed");
   return _mounted;
 }
 
 bool MemoryFs::atomicWriteFile(const char* path, const String& content) {
+  FsLock guard(*this);
   if (!_mounted) return false;
   String tmp = String(path) + ".tmp";
   File f = LittleFS.open(tmp, "w");
@@ -262,8 +289,7 @@ bool MemoryFs::atomicWriteFile(const char* path, const String& content) {
     LittleFS.remove(tmp);
     return false;
   }
-  if (LittleFS.exists(path)) LittleFS.remove(path);
-  return LittleFS.rename(tmp, path);
+  return LittleFS.rename(tmp, path);  // Atomic overwrite on LittleFS
 }
 
 void MemoryFs::loadDefaultConfig(RobotConfig& cfg) {
@@ -301,6 +327,7 @@ void MemoryFs::loadDefaultConfig(RobotConfig& cfg) {
 }
 
 bool MemoryFs::loadConfig(RobotConfig& cfg) {
+  FsLock guard(*this);
   loadDefaultConfig(cfg);
   if (!_mounted || !LittleFS.exists(PATH_CONFIG_JSON)) {
     if (_mounted) saveConfig(cfg);
@@ -341,6 +368,7 @@ bool MemoryFs::loadConfig(RobotConfig& cfg) {
 }
 
 bool MemoryFs::saveConfig(const RobotConfig& cfg) {
+  FsLock guard(*this);
   return atomicWriteFile(PATH_CONFIG_JSON, serializeConfigForFlash(cfg));
 }
 
@@ -440,6 +468,7 @@ bool MemoryFs::applyConfigJson(const String& json, RobotConfig& cfg) {
 
 // ---- Dynamic Multi-Wi-Fi List (/wifi.json) ----
 int MemoryFs::loadWifiList(WifiProfile list[], int maxCount) {
+  FsLock guard(*this);
   int count = 0;
   if (_mounted && LittleFS.exists(PATH_WIFI_JSON)) {
     File f = LittleFS.open(PATH_WIFI_JSON, "r");
@@ -461,6 +490,7 @@ int MemoryFs::loadWifiList(WifiProfile list[], int maxCount) {
 }
 
 bool MemoryFs::saveWifiList(const WifiProfile list[], int count) {
+  FsLock guard(*this);
   return atomicWriteFile(PATH_WIFI_JSON, serializeWifiJson(list, count, false));
 }
 
@@ -532,6 +562,7 @@ void MemoryFs::loadDefaultAlarms(AlarmItem alarms[MAX_ALARMS]) {
 }
 
 bool MemoryFs::loadAlarms(AlarmItem alarms[MAX_ALARMS]) {
+  FsLock guard(*this);
   loadDefaultAlarms(alarms);
   if (!_mounted || !LittleFS.exists(PATH_ALARMS_JSON)) return false;
   File f = LittleFS.open(PATH_ALARMS_JSON, "r");
@@ -542,6 +573,7 @@ bool MemoryFs::loadAlarms(AlarmItem alarms[MAX_ALARMS]) {
 }
 
 bool MemoryFs::saveAlarms(const AlarmItem alarms[MAX_ALARMS]) {
+  FsLock guard(*this);
   return atomicWriteFile(PATH_ALARMS_JSON, serializeAlarmsJson(alarms));
 }
 
@@ -584,6 +616,7 @@ bool MemoryFs::applyAlarmsJson(const String& json, AlarmItem alarms[MAX_ALARMS])
 }
 
 bool MemoryFs::loadClockPersist(ClockPersist& cp) {
+  FsLock guard(*this);
   cp.rtcScale       = 1.0;
   cp.lastNtpEpoch   = 0;
   cp.lastSavedEpoch = 0;
@@ -604,6 +637,7 @@ bool MemoryFs::loadClockPersist(ClockPersist& cp) {
 }
 
 bool MemoryFs::saveClockPersist(const ClockPersist& cp) {
+  FsLock guard(*this);
   char buf[200];
   snprintf(buf, sizeof(buf),
            "{\"rtcScale\":%.8f,\"lastNtpEpoch\":%lld,\"lastSavedEpoch\":%lld,\"syncCount\":%lu,\"lastErrMs\":%ld}",

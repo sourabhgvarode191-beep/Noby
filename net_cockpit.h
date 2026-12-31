@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-//  NobyOS 3.2 — Multi-Wi-Fi Fallback, Low-Latency WS :81, History & REST API
+//  NobyOS 3.4.0 — Multi-Wi-Fi Fallback, Low-Latency WS :81, History & REST API
 // ============================================================================
 
 #include "robot_types.h"

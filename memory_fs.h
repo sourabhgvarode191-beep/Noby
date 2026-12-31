@@ -1,11 +1,15 @@
 #pragma once
 
 // ============================================================================
-//  NobyOS 3.2 — Brownout-Safe LittleFS Storage (Config, Wi-Fi, Alarms, RTC)
+//  NobyOS 3.4.0 — Brownout-Safe LittleFS Storage (Config, Wi-Fi, Alarms, RTC)
 // ============================================================================
 
 #include "robot_types.h"
 #include <Arduino.h>
+#ifdef ESP32
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#endif
 
 struct ClockPersist {
   double   rtcScale;
@@ -19,6 +23,8 @@ class MemoryFs {
 public:
   bool begin();
   bool isMounted() const { return _mounted; }
+  void lock();    // Recursive FS mutex (no-op on host / before begin)
+  void unlock();
 
   // Config
   void   loadDefaultConfig(RobotConfig& cfg);
@@ -55,6 +61,9 @@ public:
 
 private:
   bool _mounted = false;
+#ifdef ESP32
+  SemaphoreHandle_t _fsMutex = nullptr;
+#endif
   bool atomicWriteFile(const char* path, const String& content);
 };
 

@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-//  NobyOS 3.0 — Touch DSP (Verified Pins: 33 Cheek, 4 Head, 32 Right, 15 Left)
+//  NobyOS 3.4.0 — Touch DSP (Verified Pins: 33 Cheek, 4 Head, 32 Right, 15 Left)
 //  Supports bare-hand resistive GND bridge + deep-sleep touchpad wakeup.
 // ============================================================================
 

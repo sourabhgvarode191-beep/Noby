@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-//  NobyOS 3.2 — Fast Non-Blocking USB Serial Bridge (Runs on Core 1!)
+//  NobyOS 3.4.0 — Fast Non-Blocking USB Serial Bridge (Runs on Core 1!)
 // ============================================================================
 
 #include "robot_types.h"

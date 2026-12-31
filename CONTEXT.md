@@ -21,8 +21,8 @@
 | **Motor B (Right)** | PWMB / BIN1 / BIN2 | `14` / `18` / `19` | TB6612 / Dual H-Bridge (N20 gear motors) |
 | **Optional IMU** | MPU-6050 | `21` / `22` | I2C `0x68` (optional) |
 
-### Verified Touch Plate Wiring & Active Action Mapping (`touch_pins.txt`)
-*Order after physical calibration + Left↔Right swap + Cheek↔Right swap:*
+### Touch Plate Wiring & Active Action Mapping (`touch_pins.txt`) — **pending physical verification**
+*Recorded order after earlier calibration/swaps; pad labels and mapping still need physical confirmation:*
 | Physical Pad (Calibrated) | ESP32 GPIO | Touch Channel | Active Firmware Action (`TOUCH_PINS[]`) |
 |---|---|---|---|
 | Physical **Left** | `15` | `T3` | **Cheek action** (index `0`, `PL_CHEEK`) |
@@ -46,10 +46,10 @@ Project root: `/home/sandeep/.gemini/antigravity/scratch/Noby/`
 | `touch_dsp.h` / `touch_dsp.cpp` | Median-filtered adaptive touch DSP, chords (`2s`/`5s`), `Left` 0.8s back hold, `touchSleepWakeUpEnable()` |
 | `motion_engine.h` / `motion_engine.cpp` | Slew-limited TB6612 tank driver; X/Y negated in `setManualDrive()` to match physical orientation; `setMicroTank()` capped ±28% / 80–320 ms |
 | `audio_led.h` / `audio_led.cpp` | Buzzer OFF by default; `pulseLap4ms()` (exact 4 ms); `pulseSoftChirp()` (roam opt-in); alarm buzzer; blue/pink LED PWM |
-| `rtc_clock.h` / `rtc_clock.cpp` | 12-hour AM/PM clock ONLY, `RTC_DATA_ATTR` + EMA ppm drift-AI calibration, `lastSavedEpoch` saved every 30 s, 4 deep-sleep wake alarms, unlimited-lap stopwatch, `HH:MM:SS` countdown |
-| `memory_fs.h` / `memory_fs.cpp` | Atomic temp-file LittleFS storage: `/config.json` (`cfgVer: 34`), `/wifi.json` (up to 16 profiles), `/alarms.json`, `/clock.json` |
+| `rtc_clock.h` / `rtc_clock.cpp` | 12-hour AM/PM clock ONLY, `RTC_DATA_ATTR` + EMA ppm drift-AI calibration, `lastSavedEpoch` saved every 10 min (plus sync/manual/sleep), 4 deep-sleep wake alarms, unlimited-lap stopwatch, `HH:MM:SS` countdown |
+| `memory_fs.h` / `memory_fs.cpp` | Atomic temp-file LittleFS storage: `/config.json` (`cfgVer: 35`, random 10-char AP password + 6-digit PIN), `/wifi.json` (up to 16 profiles), `/alarms.json`, `/clock.json` |
 | `net_diag.h` / `net_diag.cpp` | Auto gateway ICMP ping (`WiFi.gatewayIP()`, fast `inet_pton`), plain HTTP Cloudflare DL+UL speed test, **RAM-only** 24-pt history ring (never written to flash), `setPaused()` during scans |
-| `net_cockpit.h` / `net_cockpit.cpp` | Pure `WIFI_AP` Setup AP (`Noby-Setup` / `12345678`, CH6, `19.5 dBm`, `192.168.4.1`), multi-Wi-Fi strongest-first fallback, mDNS `noby.local`, HTTP `:80` + RFC 6455 WS `:81` (`TCP_NODELAY`, `WiFi.setSleep(false)`), `/api/backup`, `/api/restore`, `/api/speed/*` |
+| `net_cockpit.h` / `net_cockpit.cpp` | Pure `WIFI_AP` Setup AP (`Noby-Setup` / random 10-char AP password, CH6, `19.5 dBm`, `192.168.4.1`), 6-digit PIN auth on HTTP/WS, no Wi-Fi OTA (USB flash only), multi-Wi-Fi strongest-first fallback, mDNS `noby.local`, HTTP `:80` + RFC 6455 WS `:81` (`TCP_NODELAY`, `WiFi.setSleep(false)`), `/api/backup`, `/api/restore`, `/api/speed/*` |
 | `oled_ui.h` / `oled_ui.cpp` | Non-overlapping 128×64 UI (readable 30–60 cm): 12h Clock w/ `[AM]/[PM]` pill, cute cartoon cat eyes (`Neutral`, `Happy`, `Giggle`, `Love`, `Wink`, `Curious`, `Surprised`, `Blink`, `Sleepy`), full-screen toast replacement (zero eye overlap), Stopwatch, Countdown, Network w/ vector `↓`/`↑` integer `K`/`M` arrows (no `0.`), Alarms, AP, Alarm Ring, 13-item Menu |
 | `serial_cli.h` / `serial_cli.cpp` | Core 1 non-blocking USB serial JSON bridge (`@@JSON@@...`) + fire-and-forget `d <x> <y>` joystick fast path |
 | `web_assets.h` | Offline Apple-style frosted-glass Bento Web Cockpit (tabs: `Drive`, `Network`, `Clock`, `Timers`, `System`, `Guide`) |
@@ -89,7 +89,7 @@ python3 /home/sandeep/.gemini/antigravity/scratch/Noby/usb_proxy.py
 - **`Left` hold `0.8 s`:** Always **Back** (closes Menu / exits any page → Cat Eyes; from Cat Eyes → opens Menu).
 - **`Cheek + Head` hold `2 s`:** Reset Stopwatch or Countdown.
 - **`Left + Right` hold `2 s`:** Connect strongest saved Wi-Fi.
-- **`Left + Right` hold `5 s`:** Force Setup AP (`Noby-Setup` / `12345678`, CH6, `19.5 dBm`, `192.168.4.1`).
+- **`Left + Right` hold `5 s`:** Force Setup AP (`Noby-Setup` / random 10-char AP password, CH6, `19.5 dBm`, `192.168.4.1`; 6-digit PIN shown on OLED/serial).
 - **`Head` double-tap:** Jump straight to Stopwatch.
 - **Cat Eyes:** `Cheek` = Happy/Giggle + wiggle, `Head` = Clock, `Left`/`Right` = glance.
 - **Stopwatch:** `Cheek` = Start/Stop, `Head` = Lap (**4 ms buzz**).
@@ -102,7 +102,7 @@ python3 /home/sandeep/.gemini/antigravity/scratch/Noby/usb_proxy.py
 - **Buzzer:** `OFF` by default (`buzzerEnabled: false`); Lap = `4 ms` pulse; Alarms always ring.
 - **Sleep Timeout:** `0` (`Never`); alarms & manual Sleep Now still trigger deep sleep + touchpad/timer wake.
 - **Clock:** 12-hour AM/PM only, IST `+05:30` (`tzOffsetSec: 19800`), NTP `pool.ntp.org` + learned RTC `rtcScale` (observed `~0.9992`).
-- **Auto-Roam:** `autoRoamEnabled: true`, `roamMoveEnabled: true` (15–30 cm cap), `roamBuzzerEnabled: false`, `happyWiggleEnabled: true`, `roamIntervalMin: 1`, `roamMaxMovesDay: 24`.
+- **Auto-Roam:** `autoRoamEnabled: true`, `roamMoveEnabled: false` (OFF by default; opt-in, 15–30 cm cap), `roamBuzzerEnabled: false`, `happyWiggleEnabled: true`, `roamIntervalMin: 1`, `roamMaxMovesDay: 24`.
 - **Network:** Auto-pings `WiFi.gatewayIP()`; RAM-only 24-pt history graphs; no speed results written to flash; compact integer `K`/`M` arrows (no `0.`).
 - **Why not Blood (`anomalyco/blood`)?** Blood has no `xtensa-esp32-elf` target (supports x86_64/arm64/wasm32 only) and is pre-alpha.
 - **Motor power note:** Motors were manually disconnected during bench testing; TB6612 code + joystick + Emergency STOP are intact and ready when power is connected.
