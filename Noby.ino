@@ -249,12 +249,6 @@ static void handleGesture(const TouchGesture& g, unsigned long now) {
     return;
   }
 
-  if (g.type == TG_DOUBLE_TAP && g.plate == PL_HEAD) {
-    oledUi.setPage(PAGE_STOPWATCH);
-    audioLed.pulsePink(180);
-    return;
-  }
-
   if (page == PAGE_FACE) {
     if (g.type == TG_TAP && g.plate == PL_CHEEK) {
       oledUi.setFace((gRoamStep % 2 == 0) ? FACE_HAPPY : FACE_GIGGLE, 2200);

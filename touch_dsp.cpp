@@ -180,11 +180,10 @@ void TouchDsp::tick10ms(unsigned long now) {
       } else {
         uint16_t held = (uint16_t)elapsedMs((uint32_t)now, (uint32_t)_pressStart[i]);
         pushGesture(TG_RELEASE, i, held);
-        // Only emit tap if not part of an active chord or hold-back
+        // Emit TG_TAP immediately on release (no 340ms multi-tap delay)
         bool suppress = _lr2sSent || _lr5sSent || _ch2sSent || _holdBackSent[i];
         if (!suppress && held <= TOUCH_TAP_MAX_MS) {
-          _tapCount[i]++;
-          _tapDeadline[i] = now + TOUCH_MULTITAP_MS;
+          pushGesture(TG_TAP, i, held);
         }
       }
     }

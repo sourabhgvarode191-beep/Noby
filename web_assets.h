@@ -396,7 +396,6 @@ svg.g{width:100%;height:78px;display:block}
       <h3>Touch Gestures &amp; Chords</h3>
       <div class="lap-item"><b>Cheek tap</b><span class="mut">Happy cat eyes / Start-Stop timer / Select</span></div>
       <div class="lap-item"><b>Head tap</b><span class="mut">Clock / Lap (4 ms buzz) / Cycle timer preset</span></div>
-      <div class="lap-item"><b>Head double-tap</b><span class="mut">Jump straight to Stopwatch</span></div>
       <div class="lap-item"><b>Left / Right tap</b><span class="mut">Glance / Switch pages / Menu move</span></div>
       <div class="lap-item"><b>Left hold (0.8s)</b><span class="mut">Back to Cat Eyes / Open Menu</span></div>
       <div class="lap-item"><b>Cheek + Head (2s)</b><span class="mut">Reset Stopwatch or Countdown</span></div>
