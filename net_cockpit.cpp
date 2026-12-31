@@ -7,7 +7,6 @@
 #include <WebServer.h>
 #include <DNSServer.h>
 #include <ESPmDNS.h>
-#include <Update.h>
 #include <base64.h>
 #include <mbedtls/sha1.h>
 #include <string.h>
@@ -600,18 +599,6 @@ void NetCockpit::setupRoutes() {
     }
     CommandMsg m{}; m.type = CMD_APPLY_CONFIG; sendCmd(m);
     httpServer.send(200, "application/json", "{\"ok\":true}");
-  });
-
-  httpServer.on("/api/ota", HTTP_POST, []() {
-    bool ok = !Update.hasError();
-    httpServer.send(ok ? 200 : 500, "text/plain", ok ? "OTA OK! Rebooting..." : "OTA Failed");
-    if (ok) { delay(300); ESP.restart(); }
-  }, [this]() {
-    touchActivity();
-    HTTPUpload& up = httpServer.upload();
-    if (up.status == UPLOAD_FILE_START) { CommandMsg stp{}; stp.type = CMD_STOP; sendCmd(stp); Update.begin(UPDATE_SIZE_UNKNOWN); }
-    else if (up.status == UPLOAD_FILE_WRITE) Update.write(up.buf, up.currentSize);
-    else if (up.status == UPLOAD_FILE_END) Update.end(true);
   });
 }
 

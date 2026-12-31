@@ -368,9 +368,9 @@ svg.g{width:100%;height:78px;display:block}
 
     <div class="card">
       <h3>Updates &amp; Backup (USB `.bin` · huge_app Mode)</h3>
-      <div class="row">
+      <div class="row" id="otaRow">
         <input type="file" id="otaFile" accept=".bin" style="flex:1">
-        <button class="btn blue" onclick="uploadOta()">Flash .bin (USB)</button>
+        <button class="btn blue" id="otaBtn" onclick="uploadOta()">Flash .bin (USB)</button>
       </div>
       <div id="otaMsg" class="mut" style="margin-bottom:10px">Wi-Fi OTA is disabled under huge_app (3 MB) so full BLE + Wi-Fi run together. Flash .bin via USB at http://127.0.0.1:8080.</div>
       <div class="row" style="margin-bottom:0">
@@ -463,6 +463,9 @@ function sendWs(o){
 
 function connectWs(){
   isLocalUsb=(location.hostname==='127.0.0.1'||location.hostname==='localhost');
+  if(!isLocalUsb && $('otaRow')){
+    $('otaRow').style.display='none';
+  }
   if(isLocalUsb){
     const poll=()=>{
       if(joyDragging) return;
@@ -709,6 +712,7 @@ async function runLanSpeed(){
 }
 
 function uploadOta(){
+  if(!isLocalUsb){toast('Flash .bin only via USB proxy (127.0.0.1:8080)');return;}
   const f=$('otaFile').files[0]; if(!f)return toast('Select a .bin file');
   const fd=new FormData(); fd.append('update',f);
   $('otaMsg').textContent='Uploading...';
