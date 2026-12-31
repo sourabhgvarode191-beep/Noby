@@ -512,6 +512,7 @@ static void buildSnapshot(unsigned long now, const NetSummary& net, RobotSnapsho
 }
 
 void setup() {
+  Serial.setRxBufferSize(4096);
   Serial.begin(115200);
   setCpuFrequencyMhz(CPU_ACTIVE_MHZ); // Steady 240 MHz — zero Wi-Fi PLL glitches!
 

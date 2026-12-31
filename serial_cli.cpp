@@ -15,6 +15,7 @@ void SerialCli::begin(RobotConfig* cfg, AlarmItem alarms[MAX_ALARMS], WifiProfil
   _wifiCount = wifiCount;
   _cmdQ = cmdQueue;
   _pos = 0;
+  _overflow = false;
 }
 
 void SerialCli::sendCmd(const CommandMsg& cmd) {
@@ -85,11 +86,21 @@ void SerialCli::tick(const RobotSnapshot& snap, const NetSummary& net) {
     char c = (char)Serial.read();
     if (c == '\r') continue;
     if (c == '\n') {
+      if (_overflow) {
+        Serial.println("@@JSON@@{\"ok\":false,\"error\":\"line too long\"}");
+        _overflow = false;
+        _pos = 0;
+        continue;
+      }
       _buf[_pos] = '\0';
       if (_pos > 0) execLine(_buf, snap, net);
       _pos = 0;
-    } else if (_pos + 1 < sizeof(_buf)) {
-      _buf[_pos++] = c;
+    } else if (!_overflow) {
+      if (_pos + 1 < sizeof(_buf)) {
+        _buf[_pos++] = c;
+      } else {
+        _overflow = true;
+      }
     }
   }
 }
@@ -191,25 +202,54 @@ void SerialCli::execLine(const char* line, const RobotSnapshot& snap, const NetS
     return;
   }
   if (strncmp(line, "set_cfg ", 8) == 0 && _cfg) {
-    memoryFs.applyConfigJson(String(line + 8), *_cfg);
-    _cfg->firstBootDone = true;
-    memoryFs.saveConfig(*_cfg);
+    const char* payload = line + 8;
+    if (!MemoryFs::isValidJson(payload)) {
+      Serial.println("@@JSON@@{\"ok\":false,\"error\":\"invalid json\"}");
+      return;
+    }
+    RobotConfig tmpCfg = *_cfg;
+    memoryFs.applyConfigJson(String(payload), tmpCfg);
+    tmpCfg.firstBootDone = true;
+    if (!memoryFs.saveConfig(tmpCfg)) {
+      Serial.println("@@JSON@@{\"ok\":false,\"error\":\"save failed\"}");
+      return;
+    }
+    *_cfg = tmpCfg;
     CommandMsg m{}; m.type = CMD_APPLY_CONFIG; sendCmd(m);
     Serial.println("@@JSON@@{\"ok\":true}");
     return;
   }
   if (strncmp(line, "set_wifi ", 9) == 0 && _wifiList && _wifiCount) {
+    const char* payload = line + 9;
+    if (!MemoryFs::isValidJson(payload)) {
+      Serial.println("@@JSON@@{\"ok\":false,\"error\":\"invalid json\"}");
+      return;
+    }
     static WifiProfile tmp[MAX_WIFI_PROFILES];
-    int newCnt = memoryFs.applyWifiJson(String(line + 9), _wifiList, *_wifiCount, tmp, MAX_WIFI_PROFILES);
+    int newCnt = memoryFs.applyWifiJson(String(payload), _wifiList, *_wifiCount, tmp, MAX_WIFI_PROFILES);
+    if (!memoryFs.saveWifiList(tmp, newCnt)) {
+      Serial.println("@@JSON@@{\"ok\":false,\"error\":\"save failed\"}");
+      return;
+    }
     memcpy(_wifiList, tmp, sizeof(WifiProfile) * MAX_WIFI_PROFILES);
     *_wifiCount = newCnt;
-    memoryFs.saveWifiList(_wifiList, *_wifiCount);
     Serial.println("@@JSON@@{\"ok\":true}");
     return;
   }
   if (strncmp(line, "set_alarms ", 11) == 0 && _alarms) {
-    memoryFs.applyAlarmsJson(String(line + 11), _alarms);
-    memoryFs.saveAlarms(_alarms);
+    const char* payload = line + 11;
+    if (!MemoryFs::isValidJson(payload)) {
+      Serial.println("@@JSON@@{\"ok\":false,\"error\":\"invalid json\"}");
+      return;
+    }
+    AlarmItem tmpAlarms[MAX_ALARMS];
+    memcpy(tmpAlarms, _alarms, sizeof(tmpAlarms));
+    memoryFs.applyAlarmsJson(String(payload), tmpAlarms);
+    if (!memoryFs.saveAlarms(tmpAlarms)) {
+      Serial.println("@@JSON@@{\"ok\":false,\"error\":\"save failed\"}");
+      return;
+    }
+    memcpy(_alarms, tmpAlarms, sizeof(tmpAlarms));
     CommandMsg m{}; m.type = CMD_ALARM_SAVE; sendCmd(m);
     Serial.println("@@JSON@@{\"ok\":true}");
     return;

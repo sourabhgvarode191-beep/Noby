@@ -47,6 +47,7 @@ public:
   bool   saveClockPersist(const ClockPersist& cp);
 
   static String jsonEscape(const char* s);
+  static bool   isValidJson(const char* s);
 
 private:
   bool _mounted = false;

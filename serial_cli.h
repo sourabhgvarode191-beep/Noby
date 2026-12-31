@@ -20,8 +20,9 @@ private:
   WifiProfile*  _wifiList = nullptr;
   int*          _wifiCount = nullptr;
   QueueHandle_t _cmdQ = nullptr;
-  char _buf[1024];
+  char _buf[4096];
   size_t _pos = 0;
+  bool _overflow = false;
 
   void execLine(const char* line, const RobotSnapshot& snap, const NetSummary& net);
   void sendCmd(const CommandMsg& cmd);

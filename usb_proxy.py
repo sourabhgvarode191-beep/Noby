@@ -21,6 +21,27 @@ def load_index_html():
 
 INDEX_HTML = load_index_html().encode("utf-8")
 
+def _write_all(fd, data, timeout=2.0):
+    """Write all bytes to non-blocking fd, handling partial os.write and EAGAIN."""
+    view = memoryview(data)
+    sent = 0
+    total = len(view)
+    deadline = time.monotonic() + timeout
+    while sent < total:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("serial write timeout")
+        try:
+            n = os.write(fd, view[sent:])
+            if n <= 0:
+                raise OSError("serial write returned 0")
+            sent += n
+        except BlockingIOError:
+            _, w, _ = select.select([], [fd], [], min(0.05, rem))
+            if not w and time.monotonic() >= deadline:
+                raise TimeoutError("serial write timeout")
+
+
 class SerialBridge:
     def __init__(self, dev):
         self.dev = dev
@@ -51,12 +72,12 @@ class SerialBridge:
                 break
 
     def send_fast(self, line):
-        """Zero-wait fire-and-forget serial write for silky-smooth joystick control."""
+        """Low-latency serial write for joystick control (handles partial writes)."""
         with self.lock:
             try:
                 if self.fd is None:
                     self.open()
-                os.write(self.fd, (line + "\n").encode("utf-8"))
+                _write_all(self.fd, (line + "\n").encode("utf-8"), timeout=0.05)
                 return True
             except OSError:
                 return False
@@ -77,7 +98,7 @@ class SerialBridge:
                             break
                     except BlockingIOError:
                         break
-                os.write(self.fd, (line + "\n").encode("utf-8"))
+                _write_all(self.fd, (line + "\n").encode("utf-8"), timeout=min(2.0, timeout))
                 buf = b""
                 deadline = time.time() + timeout
                 while time.time() < deadline:

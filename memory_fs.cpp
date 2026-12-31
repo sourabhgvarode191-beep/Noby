@@ -69,6 +69,104 @@ static bool getJsonBool(const char* json, const char* key, bool& out) {
   return false;
 }
 
+static bool skipWs(const char*& p) {
+  while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+  return *p != '\0';
+}
+
+static bool parseJsonValue(const char*& p, int depth);
+
+static bool parseJsonString(const char*& p) {
+  if (*p != '"') return false;
+  p++;
+  while (*p) {
+    unsigned char c = (unsigned char)*p;
+    if (c == '"') { p++; return true; }
+    if (c < 0x20) return false;
+    if (c == '\\') {
+      p++;
+      if (!*p) return false;
+      char e = *p++;
+      if (e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't') continue;
+      if (e == 'u') {
+        for (int i = 0; i < 4; i++) {
+          char h = *p++;
+          bool hex = (h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F');
+          if (!hex) return false;
+        }
+        continue;
+      }
+      return false;
+    }
+    p++;
+  }
+  return false;
+}
+
+static bool parseJsonNumber(const char*& p) {
+  if (*p == '-') p++;
+  if (*p == '0') p++;
+  else if (*p >= '1' && *p <= '9') { while (*p >= '0' && *p <= '9') p++; }
+  else return false;
+  if (*p == '.') {
+    p++;
+    if (!(*p >= '0' && *p <= '9')) return false;
+    while (*p >= '0' && *p <= '9') p++;
+  }
+  if (*p == 'e' || *p == 'E') {
+    p++;
+    if (*p == '+' || *p == '-') p++;
+    if (!(*p >= '0' && *p <= '9')) return false;
+    while (*p >= '0' && *p <= '9') p++;
+  }
+  return true;
+}
+
+static bool parseJsonValue(const char*& p, int depth) {
+  if (depth > 16 || !skipWs(p)) return false;
+  if (*p == '"') return parseJsonString(p);
+  if (*p == '{') {
+    p++;
+    if (!skipWs(p)) return false;
+    if (*p == '}') { p++; return true; }
+    for (;;) {
+      if (!skipWs(p) || !parseJsonString(p)) return false;
+      if (!skipWs(p) || *p != ':') return false;
+      p++;
+      if (!parseJsonValue(p, depth + 1)) return false;
+      if (!skipWs(p)) return false;
+      if (*p == ',') { p++; continue; }
+      if (*p == '}') { p++; return true; }
+      return false;
+    }
+  }
+  if (*p == '[') {
+    p++;
+    if (!skipWs(p)) return false;
+    if (*p == ']') { p++; return true; }
+    for (;;) {
+      if (!parseJsonValue(p, depth + 1)) return false;
+      if (!skipWs(p)) return false;
+      if (*p == ',') { p++; continue; }
+      if (*p == ']') { p++; return true; }
+      return false;
+    }
+  }
+  if (strncmp(p, "true", 4) == 0)  { p += 4; return true; }
+  if (strncmp(p, "false", 5) == 0) { p += 5; return true; }
+  if (strncmp(p, "null", 4) == 0)  { p += 4; return true; }
+  if (*p == '-' || (*p >= '0' && *p <= '9')) return parseJsonNumber(p);
+  return false;
+}
+
+bool MemoryFs::isValidJson(const char* s) {
+  if (!s) return false;
+  const char* p = s;
+  if (!parseJsonValue(p, 0)) return false;
+  skipWs(p);
+  return *p == '\0';
+}
+
 String MemoryFs::jsonEscape(const char* s) {
   String out;
   out.reserve(strlen(s) + 8);
