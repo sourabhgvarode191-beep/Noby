@@ -50,6 +50,7 @@ static uint32_t      gAlarmTouchStartMs = 0;
 
 // Autonomous idle tank roam (bounded strictly inside ~15-30 cm) + silent cute phrases
 static unsigned long gNextRoamMs = 0;
+static unsigned long gLastDriveMs = 0;
 static uint8_t       gRoamStep   = 0;
 static uint16_t      gRoamMovesToday = 0;
 static uint8_t       gRoamLastDay    = 0;
@@ -73,10 +74,15 @@ static void triggerHappyWiggle() {
   gRoamStep++;
 }
 
+static void scheduleNextRoam(unsigned long now) {
+  uint32_t baseMs = (uint32_t)clampI(gConfig.roamIntervalMin, 1, 180) * 60000UL;
+  gNextRoamMs = now + baseMs + (now % 18000UL);
+}
+
 static void markActive(unsigned long now) {
   gLastActivityMs = now;
   oledUi.setDimmed(false);
-  gNextRoamMs = now + 35000UL + (now % 40000UL);
+  scheduleNextRoam(now);
 }
 
 static void postNetOp(NetOp op) {
@@ -312,10 +318,12 @@ static void processCommand(const CommandMsg& cmd, unsigned long now) {
   switch (cmd.type) {
     case CMD_DRIVE:
       motion.setManualDrive(cmd.i1, cmd.i2);
+      gLastDriveMs = now;
       markActive(now);
       break;
     case CMD_STOP:
       motion.stopAll();
+      gLastDriveMs = now;
       break;
     case CMD_SET_PAGE:
       oledUi.setPage((OledPage)clampI(cmd.i1, 0, PAGE_COUNT - 1));
@@ -397,7 +405,9 @@ static void processCommand(const CommandMsg& cmd, unsigned long now) {
 
 static void tickAutoRoam(unsigned long now, const NetSummary& ns) {
   if (!gConfig.autoRoamEnabled || rtcClock.isAlarmRinging() || rtcClock.swIsRunning()
-      || rtcClock.cdIsRunning() || motion.isManualDriving() || ns.apMode || oledUi.isMenuActive()) {
+      || rtcClock.cdIsRunning() || motion.isManualDriving() || motion.isMicroActive()
+      || (gLastDriveMs != 0 && elapsedMs((uint32_t)now, (uint32_t)gLastDriveMs) < 5000UL)
+      || ns.apMode || oledUi.isMenuActive() || oledUi.getPage() != PAGE_FACE) {
     return;
   }
   // Reset daily move counter at midnight
@@ -409,10 +419,8 @@ static void tickAutoRoam(unsigned long now, const NetSummary& ns) {
   }
   if (!timeReached((uint32_t)now, (uint32_t)gNextRoamMs)) return;
 
-  uint32_t baseMs = (uint32_t)clampI(gConfig.roamIntervalMin, 1, 180) * 60000UL;
-  gNextRoamMs = now + baseMs + (now % 18000UL);
+  scheduleNextRoam(now);
 
-  oledUi.setPage(PAGE_FACE);
   uint8_t idx = (uint8_t)((now / 13) % (sizeof(CUTE_LINES) / sizeof(CUTE_LINES[0])));
   FaceExpr faces[5] = { FACE_HAPPY, FACE_GIGGLE, FACE_LOVE, FACE_WINK, FACE_CURIOUS };
   oledUi.setFace(faces[idx % 5], 2600);
@@ -545,7 +553,7 @@ void setup() {
 
   unsigned long now = millis();
   gLastActivityMs = now;
-  gNextRoamMs = now + 40000UL;
+  scheduleNextRoam(now);
 
   if (gWakeReason == WAKE_ALARM_TIMER) {
     bool shouldResleep = false;

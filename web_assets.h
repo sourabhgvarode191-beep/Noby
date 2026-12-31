@@ -571,7 +571,7 @@ async function loadCfg(){
   $('bootEyes').checked=!!cfg.bootToEyes;
   $('invMot').checked=!!cfg.invertMotors;
   $('autoRoam').checked=cfg.autoRoamEnabled!==false;
-  $('roamMove').checked=cfg.roamMoveEnabled!==false;
+  $('roamMove').checked=!!cfg.roamMoveEnabled;
   $('roamBuz').checked=!!cfg.roamBuzzerEnabled;
   $('happyWig').checked=cfg.happyWiggleEnabled!==false;
   $('roamInt').value=String(cfg.roamIntervalMin||1);

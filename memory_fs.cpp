@@ -222,7 +222,7 @@ void MemoryFs::loadDefaultConfig(RobotConfig& cfg) {
   cfg.bleEnabled         = true;               // Always-on BLE NUS (huge_app partition)
   cfg.invertMotors       = false;
   cfg.autoRoamEnabled    = true;
-  cfg.roamMoveEnabled    = true;
+  cfg.roamMoveEnabled    = false;              // Movement OFF by default (desk drop safety)
   cfg.roamBuzzerEnabled  = false;              // Silent autonomous wake by default
   cfg.happyWiggleEnabled = true;
   cfg.bootToEyes         = false;
@@ -244,15 +244,20 @@ bool MemoryFs::loadConfig(RobotConfig& cfg) {
   String json = f.readString();
   f.close();
   bool ok = applyConfigJson(json, cfg);
-  // Migrate pre-3.4 configs once cleanly
-  if (json.indexOf("\"cfgVer\":34") < 0) {
+  // Migrate pre-3.4 configs cleanly, and migrate pre-35 once to disable roam movement by default
+  bool isV34 = (json.indexOf("\"cfgVer\":34") >= 0);
+  bool isV35 = (json.indexOf("\"cfgVer\":35") >= 0);
+  if (!isV34 && !isV35) {
     cfg.sleepTimeoutSec    = 0;
     cfg.pinkLedOnTouch     = true;
     cfg.bleEnabled         = true;
     cfg.autoRoamEnabled    = true;
-    cfg.roamMoveEnabled    = true;
+    cfg.roamMoveEnabled    = false;
     cfg.roamBuzzerEnabled  = false;
     cfg.happyWiggleEnabled = true;
+    saveConfig(cfg);
+  } else if (!isV35) {
+    cfg.roamMoveEnabled    = false;
     saveConfig(cfg);
   }
   return ok;
@@ -266,7 +271,7 @@ static String buildConfigJson(const RobotConfig& cfg, bool maskApPass) {
   String s;
   s.reserve(640);
   s += "{";
-  s += "\"cfgVer\":34,";
+  s += "\"cfgVer\":35,";
   s += "\"robotName\":\"" + MemoryFs::jsonEscape(cfg.robotName) + "\",";
   s += "\"apSsid\":\"" + MemoryFs::jsonEscape(cfg.apSsid) + "\",";
   s += "\"apPass\":\"";
