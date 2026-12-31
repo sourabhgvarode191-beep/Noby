@@ -38,6 +38,8 @@ private:
 
   char _rxBuf[160];
   size_t _rxPos = 0;
+  bool _rxOverflow = false;
+  uint16_t _mtu = 23;
 
   void sendCmd(const CommandMsg& m);
   void execLine(const char* line);

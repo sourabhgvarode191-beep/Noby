@@ -240,9 +240,34 @@ class Handler(BaseHTTPRequestHandler):
         elif p == "/api/alarms":
             res = BRIDGE.query("set_alarms " + body, timeout=2.5)
         elif p == "/api/restore":
-            res = BRIDGE.query("set_cfg " + body, timeout=2.5)
-            if '"hour24"' in body:
-                BRIDGE.query("set_alarms " + body, timeout=2.5)
+            try:
+                obj = json.loads(body)
+            except Exception:
+                self._send_json(400, '{"error":"invalid json"}')
+                return
+            if not isinstance(obj, dict):
+                self._send_json(400, '{"error":"invalid json"}')
+                return
+            results = []
+            handled = False
+            if 'config' in obj:
+                handled = True
+                results.append(BRIDGE.query('set_cfg ' + json.dumps(obj['config'], separators=(',',':')), timeout=2.5))
+            if 'alarms' in obj:
+                handled = True
+                results.append(BRIDGE.query('set_alarms ' + json.dumps(obj['alarms'], separators=(',',':')), timeout=2.5))
+            if 'wifi' in obj:
+                handled = True
+                # Firmware preserves existing passwords server-side when '****'.
+                results.append(BRIDGE.query('set_wifi ' + json.dumps(obj['wifi'], separators=(',',':')), timeout=2.5))
+            if not handled:
+                # Flat legacy config JSON.
+                results.append(BRIDGE.query('set_cfg ' + json.dumps(obj, separators=(',',':')), timeout=2.5))
+            if any(r is None for r in results):
+                self._send_json(503, json.dumps({"error":"serial timeout","note":"Wi-Fi passwords are not stored in backups"}))
+            else:
+                self._send_json(200, json.dumps({"ok":True,"note":"Wi-Fi passwords are not stored in backups"}))
+            return
         elif p == "/api/ota":
             # Support local USB .bin upload directly from browser without Wi-Fi!
             self._handle_usb_ota()
@@ -253,7 +278,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(200 if res else 503, res or '{"error":"serial timeout"}')
 
     def _handle_usb_ota(self):
-        import subprocess, tempfile, glob
+        import subprocess, tempfile, glob, shutil
         n = int(self.headers.get("Content-Length", "0") or "0")
         raw = self.rfile.read(n) if n > 0 else b""
         ctype = self.headers.get("Content-Type", "")
@@ -264,22 +289,28 @@ class Handler(BaseHTTPRequestHandler):
             parts = raw.split(b)
             for part in parts:
                 if b"filename=" in part and b"\r\n\r\n" in part:
-                    data = part.split(b"\r\n\r\n", 1)[1].rstrip(b"\r\n")
+                    data = part.split(b"\r\n\r\n", 1)[1]
+                    if data.endswith(b'\r\n'):
+                        data = data[:-2]
                     break
-        if len(data) < 4096:
-            self._send_json(400, "Invalid .bin file")
+        if len(data) < 4096 or data[0] != 0xE9:
+            self._send_json(400, '{"error":"invalid .bin: ESP32 app image must be >= 4096 bytes and start with 0xE9"}')
             return
         tf = tempfile.NamedTemporaryFile(suffix=".bin", delete=False)
         tf.write(data); tf.close()
-        tools = glob.glob("/home/sandeep/.arduino15/packages/esp32/tools/esptool_py/*/esptool")
-        if not tools:
+        esptool = shutil.which('esptool') or shutil.which('esptool.py')
+        if not esptool:
+            tools = glob.glob(os.path.expanduser('~/.arduino15/packages/esp32/tools/esptool_py/*/esptool'))
+            if tools:
+                esptool = tools[0]
+        if not esptool:
             os.unlink(tf.name)
             self._send_json(500, "esptool not found")
             return
         with BRIDGE.lock:
             if BRIDGE.fd is not None:
                 os.close(BRIDGE.fd); BRIDGE.fd = None
-            r = subprocess.run([tools[0], "--port", PORT_DEV, "--baud", "921600", "write-flash", "0x10000", tf.name], capture_output=True, text=True)
+            r = subprocess.run([esptool, "--port", PORT_DEV, "--baud", "921600", "write-flash", "0x10000", tf.name], capture_output=True, text=True)
             os.unlink(tf.name)
             time.sleep(0.5)
             try: BRIDGE.open()

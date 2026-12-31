@@ -159,17 +159,34 @@ void BleCtrl::handleRx(const char* data, size_t len) {
     char ch = data[i];
     if (ch == '\r') continue;
     if (ch == '\n') {
-      _rxBuf[_rxPos] = '\0';
-      if (_rxPos > 0) execLine(_rxBuf);
+      if (!_rxOverflow) {
+        _rxBuf[_rxPos] = '\0';
+        if (_rxPos > 0) execLine(_rxBuf);
+      }
       _rxPos = 0;
+      _rxOverflow = false;
     } else if (_rxPos + 1 < sizeof(_rxBuf)) {
-      _rxBuf[_rxPos++] = ch;
+      if (!_rxOverflow) _rxBuf[_rxPos++] = ch;
+    } else {
+      // Overflow without newline: discard the whole partial command cleanly.
+      _rxOverflow = true;
     }
   }
-  // Also support single-packet commands without trailing newline (common in nRF Connect / Web BLE)
-  if (_rxPos > 0 && (_rxBuf[0] == '{' || _rxBuf[0] == 'd' || strcmp(_rxBuf, "stop") == 0)) {
+  if (_rxOverflow) {
+    _rxPos = 0;
+    _rxOverflow = false;
+    return;
+  }
+  // Support single-write commands without trailing newline (nRF Connect / Web BLE).
+  // A single '{' object is only executed once its closing '}' has arrived.
+  if (_rxPos > 0) {
     _rxBuf[_rxPos] = '\0';
-    if (_rxBuf[0] != '{' || _rxBuf[_rxPos - 1] == '}') {
+    if (_rxBuf[0] == '{') {
+      if (_rxBuf[_rxPos - 1] == '}') {
+        execLine(_rxBuf);
+        _rxPos = 0;
+      }
+    } else {
       execLine(_rxBuf);
       _rxPos = 0;
     }
@@ -264,6 +281,17 @@ void BleCtrl::tick(unsigned long now, const RobotSnapshot& snap, const NetSummar
     net.downMbps, net.upMbps,
     (unsigned long)c.swElapsedMs, (unsigned long)c.cdRemainMs
   );
-  gTxChar->setValue((uint8_t*)buf, strlen(buf));
-  gTxChar->notify();
+  if (gBleServer) {
+    uint16_t mtu = gBleServer->getPeerMTU(gBleServer->getConnId());
+    _mtu = (mtu < 23) ? 23 : mtu;
+  }
+  size_t chunkSize = (size_t)_mtu - 3;
+  if (chunkSize > 180) chunkSize = 180;
+  size_t total = strlen(buf);
+  for (size_t off = 0; off < total; off += chunkSize) {
+    size_t n = total - off;
+    if (n > chunkSize) n = chunkSize;
+    gTxChar->setValue((uint8_t*)buf + off, n);
+    gTxChar->notify();
+  }
 }

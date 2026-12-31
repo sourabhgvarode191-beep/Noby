@@ -194,7 +194,7 @@ svg.g{width:100%;height:78px;display:block}
       </div>
       <div class="row" style="margin-top:12px;margin-bottom:0">
         <button class="btn blue" onclick="sendWs({c:'speedwan'})">Run Speed Test</button>
-        <button class="btn" onclick="runLanSpeed()">LAN Speed Test</button>
+        <button class="btn" id="lanSpdBtn" onclick="runLanSpeed()">LAN Speed Test</button>
         <span class="mut">Loss: <b id="pLoss">0%</b> · Avg: <b id="pAvg">--</b> · RAM only</span>
       </div>
       <div class="svgbox"><div class="mut" style="margin-bottom:4px">Router Ping History (RAM only · red bar = drop)</div><svg id="pingSvg" class="g" viewBox="0 0 320 78"></svg></div>
@@ -330,6 +330,7 @@ svg.g{width:100%;height:78px;display:block}
       <h3>Customization, LEDs &amp; Power</h3>
       <div class="row"><span style="width:130px" class="mut">Robot Name</span><input id="robName" style="flex:1"></div>
       <div class="row"><span style="width:130px" class="mut">Setup AP SSID</span><input id="apSsid" style="flex:1"></div>
+      <div class="row"><span style="width:130px" class="mut">AP Password</span><input id="apPass" type="password" placeholder="Leave blank to keep current (min 8 chars)" style="flex:1"></div>
       <div class="row" style="justify-content:space-between">
         <div><div>Always-On Bluetooth (BLE NUS)</div><div class="mut">Runs alongside Wi-Fi (huge_app 3 MB partition)</div></div>
         <label class="sw"><input id="bleOn" type="checkbox"><span class="tk"></span></label>
@@ -428,7 +429,7 @@ svg.g{width:100%;height:78px;display:block}
 <div class="toast" id="toast"></div>
 
 <script>
-let ws,cfg=null,wifiList=[],alarms=[],lastLapCount=-1,isLocalUsb=false,joyDragging=false,driveInFlight=false,wsAuthed=false;
+let ws,cfg=null,wifiList=[],alarms=[],lastLapCount=-1,isLocalUsb=false,joyDragging=false,driveInFlight=false,wsAuthed=false,historyTimer=null;
 const CSRF=(document.querySelector('meta[name="noby-csrf"]')||{}).content||'';
 const DAYS=['SUN','MON','TUE','WED','THU','FRI','SAT'],MONS=['JAN','FEB','MAR','APR','MAY','JUN','JUL','AUG','SEP','OCT','NOV','DEC'];
 const $=id=>document.getElementById(id);
@@ -466,14 +467,17 @@ async function promptPin(){
   }catch(_){}
 }
 async function downloadBackup(){
-  const r=await apiFetch('/api/backup');
-  if(!r.ok){toast('Backup failed');return;}
-  const blob=await r.blob();
-  const a=document.createElement('a');
-  a.href=URL.createObjectURL(blob);
-  a.download='noby-backup.json';
-  a.click();
-  setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+  try{
+    const r=await apiFetch('/api/backup');
+    if(!r.ok){toast('Backup failed');return;}
+    const blob=await r.blob();
+    const a=document.createElement('a');
+    a.href=URL.createObjectURL(blob);
+    a.download='noby-backup.json';
+    a.click();
+    setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+    toast('Backup downloaded — Wi-Fi passwords are excluded');
+  }catch(_){toast('Backup failed');}
 }
 
 document.querySelectorAll('nav button').forEach(b=>{
@@ -508,13 +512,14 @@ function connectWs(){
   isLocalUsb=(location.hostname==='127.0.0.1'||location.hostname==='localhost');
   if(!isLocalUsb && $('otaRow')) $('otaRow').style.display='none';
   if(!isLocalUsb && $('pinBtn')) $('pinBtn').style.display='inline-block';
+  if(isLocalUsb && $('lanSpdBtn')) $('lanSpdBtn').style.display='none';
   if(isLocalUsb){
     wsAuthed=true;
     const poll=()=>{
       if(joyDragging) return;
       fetch('/api/status').then(r=>r.json()).then(d=>{$('wsDot').classList.add('ok');applySnap(d);}).catch(()=>$('wsDot').classList.remove('ok'));
     };
-    poll(); setInterval(poll,850); setInterval(()=>{if(!joyDragging)loadHistory();},4500); return;
+    poll(); setInterval(poll,850); if(!historyTimer) historyTimer=setInterval(()=>{if(!joyDragging)loadHistory();},4500); return;
   }
   ws=new WebSocket(`ws://${location.hostname}:81/`);
   ws.onopen=()=>{
@@ -538,7 +543,7 @@ function connectWs(){
       applySnap(d);
     }catch(_){}
   };
-  setInterval(()=>{if(!joyDragging)loadHistory();},4500);
+  if(!historyTimer) historyTimer=setInterval(()=>{if(!joyDragging)loadHistory();},4500);
 }
 
 function applySnap(d){
@@ -617,32 +622,40 @@ async function loadHistory(){
 }
 
 async function loadCfg(){
-  cfg=await (await fetch('/api/config')).json();
-  $('robName').value=cfg.robotName||'Noby';
-  $('apSsid').value=cfg.apSsid||'Noby-Setup';
-  $('ntpSrv').value=cfg.ntpServer||'pool.ntp.org';
-  $('tzOff').value=String(cfg.tzOffsetSec||19800);
-  $('sleepSec').value=cfg.sleepTimeoutSec;
-  $('contrast').value=cfg.oledContrast; $('cVal').textContent=cfg.oledContrast;
-  $('touchSens').value=cfg.touchSensPct; $('tVal').textContent=cfg.touchSensPct;
-  $('maxSpd').value=cfg.maxSpeedPct; $('mVal').textContent=cfg.maxSpeedPct;
-  $('buzOn').checked=!!cfg.buzzerEnabled;
-  $('bleOn').checked=cfg.bleEnabled!==false;
-  $('pinkTouch').checked=cfg.pinkLedOnTouch!==false;
-  $('bootEyes').checked=!!cfg.bootToEyes;
-  $('invMot').checked=!!cfg.invertMotors;
-  $('autoRoam').checked=cfg.autoRoamEnabled!==false;
-  $('roamMove').checked=!!cfg.roamMoveEnabled;
-  $('roamBuz').checked=!!cfg.roamBuzzerEnabled;
-  $('happyWig').checked=cfg.happyWiggleEnabled!==false;
-  $('roamInt').value=String(cfg.roamIntervalMin||1);
-  $('roamMax').value=cfg.roamMaxMovesDay!=null?cfg.roamMaxMovesDay:24;
+  try{
+    const r=await apiFetch('/api/config');
+    if(!r.ok){toast('Failed to load settings ('+r.status+')');return;}
+    cfg=await r.json();
+    $('robName').value=cfg.robotName||'Noby';
+    $('apSsid').value=cfg.apSsid||'Noby-Setup';
+    $('ntpSrv').value=cfg.ntpServer||'pool.ntp.org';
+    $('tzOff').value=String(cfg.tzOffsetSec??19800);
+    $('sleepSec').value=cfg.sleepTimeoutSec;
+    $('contrast').value=cfg.oledContrast; $('cVal').textContent=cfg.oledContrast;
+    $('touchSens').value=cfg.touchSensPct; $('tVal').textContent=cfg.touchSensPct;
+    $('maxSpd').value=cfg.maxSpeedPct; $('mVal').textContent=cfg.maxSpeedPct;
+    $('buzOn').checked=!!cfg.buzzerEnabled;
+    $('bleOn').checked=cfg.bleEnabled!==false;
+    $('pinkTouch').checked=cfg.pinkLedOnTouch!==false;
+    $('bootEyes').checked=!!cfg.bootToEyes;
+    $('invMot').checked=!!cfg.invertMotors;
+    $('autoRoam').checked=cfg.autoRoamEnabled!==false;
+    $('roamMove').checked=!!cfg.roamMoveEnabled;
+    $('roamBuz').checked=!!cfg.roamBuzzerEnabled;
+    $('happyWig').checked=cfg.happyWiggleEnabled!==false;
+    $('roamInt').value=String(cfg.roamIntervalMin||1);
+    $('roamMax').value=cfg.roamMaxMovesDay!=null?cfg.roamMaxMovesDay:24;
+  }catch(_){toast('Failed to load settings');}
 }
 
 async function loadWifi(){
-  wifiList=await (await fetch('/api/wifi')).json();
-  if(!wifiList.length) wifiList=[{ssid:'',pass:''}];
-  renderWifi();
+  try{
+    const r=await apiFetch('/api/wifi');
+    if(!r.ok){toast('Failed to load Wi-Fi ('+r.status+')');return;}
+    wifiList=await r.json();
+    if(!wifiList.length) wifiList=[{ssid:'',pass:''}];
+    renderWifi();
+  }catch(_){toast('Failed to load Wi-Fi');}
 }
 function renderWifi(){
   const root=$('wifiList');
@@ -664,18 +677,28 @@ function renderWifi(){
 }
 function addWifiRow(){if(wifiList.length>=16)return toast('Max 16 networks');wifiList.push({ssid:'',pass:''});renderWifi();}
 async function saveWifi(){
-  const clean=wifiList.filter(w=>w.ssid&&w.ssid.trim());
-  const r=await apiFetch('/api/wifi',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(clean)});
-  if(r.ok){toast('Saved '+clean.length+' network(s)');await loadWifi();}
+  try{
+    const clean=wifiList.filter(w=>w.ssid&&w.ssid.trim());
+    const r=await apiFetch('/api/wifi',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(clean)});
+    if(r.ok){toast('Saved '+clean.length+' network(s)');await loadWifi();}
+    else toast('Failed to save Wi-Fi ('+r.status+')');
+  }catch(_){toast('Failed to save Wi-Fi');}
 }
 
 async function patchCfg(obj,msg){
-  const r=await apiFetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(obj)});
-  if(r.ok){toast(msg||'Saved');await loadCfg();}
+  try{
+    const r=await apiFetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(obj)});
+    if(r.ok){toast(msg||'Saved');await loadCfg();return true;}
+    toast('Save failed ('+r.status+')');
+    return false;
+  }catch(_){toast('Save failed');return false;}
 }
-function saveClockCfg(){patchCfg({ntpServer:$('ntpSrv').value.trim(),tzOffsetSec:Number($('tzOff').value)},'Clock saved');sendWs({c:'ntp'});}
-function saveSys(){
-  patchCfg({
+async function saveClockCfg(){
+  const ok=await patchCfg({ntpServer:$('ntpSrv').value.trim(),tzOffsetSec:Number($('tzOff').value)},'Clock saved');
+  if(ok) sendWs({c:'ntp'});
+}
+async function saveSys(){
+  const obj={
     robotName:$('robName').value.trim()||'Noby',
     apSsid:$('apSsid').value.trim()||'Noby-Setup',
     sleepTimeoutSec:Number($('sleepSec').value),
@@ -693,13 +716,17 @@ function saveSys(){
     happyWiggleEnabled:$('happyWig').checked,
     roamIntervalMin:Number($('roamInt').value),
     roamMaxMovesDay:Number($('roamMax').value)
-  },'All settings saved');
+  };
+  const apPass=$('apPass')?$('apPass').value:'';
+  if(apPass.length>=8) obj.apPass=apPass;
+  const ok=await patchCfg(obj,'All settings saved');
+  if(ok && $('apPass')) $('apPass').value='';
 }
 async function restoreBackup(){
   const f=$('bakFile').files[0]; if(!f)return toast('Pick a backup .json');
   const txt=await f.text();
   const r=await apiFetch('/api/restore',{method:'POST',headers:{'Content-Type':'application/json'},body:txt});
-  if(r.ok){toast('Backup restored!');await loadCfg();await loadAlarms();}
+  if(r.ok){toast('Backup restored — existing Wi-Fi passwords kept');await loadCfg();await loadAlarms();await loadWifi();}
   else toast('Restore failed');
 }
 ['contrast','touchSens','maxSpd'].forEach((id,k)=>{
@@ -733,44 +760,79 @@ function pickSsid(s){
 }
 
 async function loadAlarms(){
-  alarms=await (await fetch('/api/alarms')).json();
-  const root=$('alarmList');
-  root.replaceChildren();
-  alarms.forEach((a,i)=>{
-    let h12=a.hour24%12; if(h12===0)h12=12; const pm=a.hour24>=12;
-    const row=document.createElement('div'); row.className='alarm-row';
-    const sw=document.createElement('label'); sw.className='sw';
-    const en=document.createElement('input'); en.type='checkbox'; en.id='ae'+i; en.checked=!!a.enabled;
-    const tk=document.createElement('span'); tk.className='tk';
-    sw.append(en,tk);
-    const hi=document.createElement('input'); hi.id='ah'+i; hi.type='number'; hi.min='1'; hi.max='12'; hi.value=String(h12); hi.style.width='54px';
-    const colon=document.createElement('span'); colon.textContent=':';
-    const mi=document.createElement('input'); mi.id='am'+i; mi.type='number'; mi.min='0'; mi.max='59'; mi.value=String(a.minute).padStart(2,'0'); mi.style.width='54px';
-    const ap=document.createElement('select'); ap.id='ap'+i;
-    [['0','AM'],['1','PM']].forEach(([v,t])=>{const o=document.createElement('option');o.value=v;o.textContent=t;ap.appendChild(o);});
-    ap.value=pm?'1':'0';
-    const li=document.createElement('input'); li.id='al'+i; li.value=a.label||('Alarm '+(i+1)); li.style.flex='1'; li.style.minWidth='90px';
-    const ds=document.createElement('select'); ds.id='ad'+i;
-    [['127','Daily'],['0','Once'],['62','Wkdays']].forEach(([v,t])=>{const o=document.createElement('option');o.value=v;o.textContent=t;ds.appendChild(o);});
-    ds.value=String(a.daysMask);
-    row.append(sw,hi,colon,mi,ap,li,ds);
-    root.appendChild(row);
-  });
+  try{
+    const res=await apiFetch('/api/alarms');
+    if(!res.ok){toast('Failed to load alarms ('+res.status+')');return;}
+    alarms=await res.json();
+    const root=$('alarmList');
+    root.replaceChildren();
+    const DAY_LETTERS=['S','M','T','W','T','F','S'];
+    alarms.forEach((a,i)=>{
+      let h12=a.hour24%12; if(h12===0)h12=12; const pm=a.hour24>=12;
+      const row=document.createElement('div'); row.className='alarm-row';
+      const sw=document.createElement('label'); sw.className='sw';
+      const en=document.createElement('input'); en.type='checkbox'; en.id='ae'+i; en.checked=!!a.enabled;
+      const tk=document.createElement('span'); tk.className='tk';
+      sw.append(en,tk);
+      const hi=document.createElement('input'); hi.id='ah'+i; hi.type='number'; hi.min='1'; hi.max='12'; hi.value=String(h12); hi.style.width='54px';
+      const colon=document.createElement('span'); colon.textContent=':';
+      const mi=document.createElement('input'); mi.id='am'+i; mi.type='number'; mi.min='0'; mi.max='59'; mi.value=String(a.minute).padStart(2,'0'); mi.style.width='54px';
+      const ap=document.createElement('select'); ap.id='ap'+i;
+      [['0','AM'],['1','PM']].forEach(([v,t])=>{const o=document.createElement('option');o.value=v;o.textContent=t;ap.appendChild(o);});
+      ap.value=pm?'1':'0';
+      const li=document.createElement('input'); li.id='al'+i; li.value=a.label||('Alarm '+(i+1)); li.style.flex='1'; li.style.minWidth='90px';
+      const ds=document.createElement('select'); ds.id='ad'+i;
+      [['127','Daily'],['0','Once'],['62','Wkdays']].forEach(([v,t])=>{const o=document.createElement('option');o.value=v;o.textContent=t;ds.appendChild(o);});
+      let mask=(a.daysMask!=null&&!isNaN(Number(a.daysMask)))?Number(a.daysMask):127;
+      const dayPills=document.createElement('div');
+      dayPills.style.display='flex'; dayPills.style.flexWrap='wrap'; dayPills.style.gap='4px'; dayPills.style.width='100%';
+      const pillBtns=[];
+      const ensureCustom=()=>{
+        let cust=Array.from(ds.options).find(o=>['127','0','62'].indexOf(o.value)<0);
+        if(!cust){cust=document.createElement('option');cust.value=String(mask);cust.textContent='Custom';ds.appendChild(cust);}
+        return cust;
+      };
+      const syncSelect=()=>{
+        const val=String(mask);
+        if(['127','0','62'].indexOf(val)>=0){ds.value=val;}
+        else{const cust=ensureCustom();cust.value=val;cust.textContent='Custom';ds.value=val;}
+      };
+      const syncPills=()=>{pillBtns.forEach((b,bit)=>b.classList.toggle('blue',!!(mask&(1<<bit))));};
+      DAY_LETTERS.forEach((letter,bit)=>{
+        const b=document.createElement('button');
+        b.type='button'; b.className='btn pill'; b.textContent=letter;
+        b.style.padding='5px 9px'; b.style.fontSize='12px'; b.style.minWidth='0';
+        b.addEventListener('click',()=>{mask=mask^(1<<bit);syncPills();syncSelect();});
+        pillBtns.push(b); dayPills.appendChild(b);
+      });
+      ds.addEventListener('change',()=>{mask=Number(ds.value)||0;syncPills();});
+      syncPills(); syncSelect();
+      row.append(sw,hi,colon,mi,ap,li,ds,dayPills);
+      root.appendChild(row);
+    });
+  }catch(_){toast('Failed to load alarms');}
 }
 async function saveAlarms(){
-  const out=[0,1,2,3].map(i=>{
-    let h=Math.max(1,Math.min(12,Number($('ah'+i).value)||12));
-    const pm=$('ap'+i).value==='1';
-    let h24=(h%12)+(pm?12:0);
-    return {enabled:$('ae'+i).checked,hour24:h24,minute:Math.max(0,Math.min(59,Number($('am'+i).value)||0)),daysMask:Number($('ad'+i).value),label:$('al'+i).value.trim()||('Alarm '+(i+1))};
-  });
-  const r=await apiFetch('/api/alarms',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(out)});
-  if(r.ok) toast('Alarms saved');
+  try{
+    const out=[0,1,2,3].map(i=>{
+      let h=Math.max(1,Math.min(12,Number($('ah'+i).value)||12));
+      const pm=$('ap'+i).value==='1';
+      let h24=(h%12)+(pm?12:0);
+      return {enabled:$('ae'+i).checked,hour24:h24,minute:Math.max(0,Math.min(59,Number($('am'+i).value)||0)),daysMask:Number($('ad'+i).value),label:$('al'+i).value.trim()||('Alarm '+(i+1))};
+    });
+    const r=await apiFetch('/api/alarms',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(out)});
+    if(r.ok) toast('Alarms saved');
+    else toast('Failed to save alarms ('+r.status+')');
+  }catch(_){toast('Failed to save alarms');}
 }
 
 async function loadLaps(){
-  const laps=await (await fetch('/api/laps')).json();
-  $('lapList').innerHTML=laps.map(l=>`<div class="lap-item"><b>Lap ${l.n}</b><span>+${fmtSw(l.lap)}</span><span class="mut">${fmtSw(l.split)}</span></div>`).join('')||'<div class="mut" style="text-align:center;padding:10px">No laps recorded yet</div>';
+  try{
+    const r=await apiFetch('/api/laps');
+    if(!r.ok){toast('Failed to load laps ('+r.status+')');return;}
+    const laps=await r.json();
+    $('lapList').innerHTML=laps.map(l=>`<div class="lap-item"><b>Lap ${l.n}</b><span>+${fmtSw(l.lap)}</span><span class="mut">${fmtSw(l.split)}</span></div>`).join('')||'<div class="mut" style="text-align:center;padding:10px">No laps recorded yet</div>';
+  }catch(_){toast('Failed to load laps');}
 }
 
 function pickPreset(mins){

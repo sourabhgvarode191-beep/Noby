@@ -21,6 +21,29 @@ static const char* findKeyVal(const char* json, const char* key) {
   return p;
 }
 
+static const char* findJsonObjEnd(const char* objStart) {
+  if (!objStart || *objStart != '{') return nullptr;
+  int depth = 0;
+  bool inString = false;
+  bool escaped = false;
+  for (const char* p = objStart; *p; p++) {
+    char c = *p;
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (c == '\\') escaped = true;
+      else if (c == '"') inString = false;
+      continue;
+    }
+    if (c == '"') inString = true;
+    else if (c == '{') depth++;
+    else if (c == '}') {
+      if (--depth == 0) return p;
+      if (depth < 0) return nullptr;
+    }
+  }
+  return nullptr;
+}
+
 static bool getJsonStr(const char* json, const char* key, char* out, size_t len) {
   const char* p = findKeyVal(json, key);
   if (!p || *p != '"') return false;
@@ -473,7 +496,7 @@ int MemoryFs::applyWifiJson(const String& json, const WifiProfile oldList[], int
   while (count < maxCount) {
     const char* objStart = strchr(cur, '{');
     if (!objStart) break;
-    const char* objEnd = strchr(objStart, '}');
+    const char* objEnd = findJsonObjEnd(objStart);
     if (!objEnd) break;
     String slice = json.substring(objStart - s, (objEnd - s) + 1);
     char ssid[33] = {0}, pass[65] = {0};
@@ -544,7 +567,7 @@ bool MemoryFs::applyAlarmsJson(const String& json, AlarmItem alarms[MAX_ALARMS])
   for (int i = 0; i < MAX_ALARMS; i++) {
     const char* objStart = strchr(cur, '{');
     if (!objStart) break;
-    const char* objEnd = strchr(objStart, '}');
+    const char* objEnd = findJsonObjEnd(objStart);
     if (!objEnd) break;
     String slice = json.substring(objStart - s, (objEnd - s) + 1);
     bool bv; int32_t iv; char lbl[16];
