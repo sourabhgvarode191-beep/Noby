@@ -161,22 +161,24 @@ bool MemoryFs::loadConfig(RobotConfig& cfg) {
 }
 
 bool MemoryFs::saveConfig(const RobotConfig& cfg) {
-  return atomicWriteFile(PATH_CONFIG_JSON, serializeConfigJson(cfg));
+  return atomicWriteFile(PATH_CONFIG_JSON, serializeConfigForFlash(cfg));
 }
 
-String MemoryFs::serializeConfigJson(const RobotConfig& cfg) {
+static String buildConfigJson(const RobotConfig& cfg, bool maskApPass) {
   String s;
   s.reserve(640);
   s += "{";
   s += "\"cfgVer\":34,";
-  s += "\"robotName\":\"" + jsonEscape(cfg.robotName) + "\",";
-  s += "\"apSsid\":\"" + jsonEscape(cfg.apSsid) + "\",";
-  s += "\"apPass\":\"****\",";
-  s += "\"pingTarget\":\"" + jsonEscape(cfg.pingTarget) + "\",";
+  s += "\"robotName\":\"" + MemoryFs::jsonEscape(cfg.robotName) + "\",";
+  s += "\"apSsid\":\"" + MemoryFs::jsonEscape(cfg.apSsid) + "\",";
+  s += "\"apPass\":\"";
+  s += maskApPass ? "****" : MemoryFs::jsonEscape(cfg.apPass).c_str();
+  s += "\",";
+  s += "\"pingTarget\":\"" + MemoryFs::jsonEscape(cfg.pingTarget) + "\",";
   s += "\"pingIntervalSec\":" + String(cfg.pingIntervalSec) + ",";
-  s += "\"speedUrl\":\"" + jsonEscape(cfg.speedUrl) + "\",";
+  s += "\"speedUrl\":\"" + MemoryFs::jsonEscape(cfg.speedUrl) + "\",";
   s += "\"tzOffsetSec\":" + String(cfg.tzOffsetSec) + ",";
-  s += "\"ntpServer\":\"" + jsonEscape(cfg.ntpServer) + "\",";
+  s += "\"ntpServer\":\"" + MemoryFs::jsonEscape(cfg.ntpServer) + "\",";
   s += "\"sleepTimeoutSec\":" + String(cfg.sleepTimeoutSec) + ",";
   s += "\"oledContrast\":" + String(cfg.oledContrast) + ",";
   s += "\"buzzerEnabled\":" + String(cfg.buzzerEnabled ? "true" : "false") + ",";
@@ -200,6 +202,14 @@ String MemoryFs::serializeConfigJson(const RobotConfig& cfg) {
   s += "\"firstBootDone\":" + String(cfg.firstBootDone ? "true" : "false");
   s += "}";
   return s;
+}
+
+String MemoryFs::serializeConfigJson(const RobotConfig& cfg) {
+  return buildConfigJson(cfg, true);
+}
+
+String MemoryFs::serializeConfigForFlash(const RobotConfig& cfg) {
+  return buildConfigJson(cfg, false);
 }
 
 bool MemoryFs::applyConfigJson(const String& json, RobotConfig& cfg) {

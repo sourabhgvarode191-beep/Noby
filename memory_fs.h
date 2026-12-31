@@ -24,7 +24,8 @@ public:
   void   loadDefaultConfig(RobotConfig& cfg);
   bool   loadConfig(RobotConfig& cfg);
   bool   saveConfig(const RobotConfig& cfg);
-  String serializeConfigJson(const RobotConfig& cfg);
+  String serializeConfigJson(const RobotConfig& cfg);      // Masked (safe for clients)
+  String serializeConfigForFlash(const RobotConfig& cfg);  // Unmasked (flash persistence only)
   bool   applyConfigJson(const String& json, RobotConfig& cfg);
 
   // Dynamic Multi-Wi-Fi Profiles (/wifi.json — up to MAX_WIFI_PROFILES)
