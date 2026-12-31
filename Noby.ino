@@ -72,7 +72,7 @@ static void triggerHappyWiggle() {
 static void markActive(unsigned long now) {
   gLastActivityMs = now;
   oledUi.setDimmed(false);
-  gNextRoamMs = now + 35000UL + (millis() % 40000UL);
+  gNextRoamMs = now + 35000UL + (now % 40000UL);
 }
 
 static void postNetOp(NetOp op) {
@@ -380,10 +380,10 @@ static void tickAutoRoam(unsigned long now, const NetSummary& ns) {
     gRoamLastDay = cs.day;
     gRoamMovesToday = 0;
   }
-  if (now < gNextRoamMs) return;
+  if (!timeReached((uint32_t)now, (uint32_t)gNextRoamMs)) return;
 
   uint32_t baseMs = (uint32_t)clampI(gConfig.roamIntervalMin, 1, 180) * 60000UL;
-  gNextRoamMs = now + baseMs + (millis() % 18000UL);
+  gNextRoamMs = now + baseMs + (now % 18000UL);
 
   oledUi.setPage(PAGE_FACE);
   uint8_t idx = (uint8_t)((now / 13) % (sizeof(CUTE_LINES) / sizeof(CUTE_LINES[0])));
@@ -446,7 +446,7 @@ static void buildSnapshot(unsigned long now, const NetSummary& net, RobotSnapsho
   out.oledFps  = oledUi.getFps();
   out.wakeReason = gWakeReason;
 
-  uint32_t idleMs = now - gLastActivityMs;
+  uint32_t idleMs = elapsedMs((uint32_t)now, (uint32_t)gLastActivityMs);
   uint32_t slpMs  = (uint32_t)gConfig.sleepTimeoutSec * 1000UL;
   if (gConfig.sleepTimeoutSec == 0 || idleMs >= slpMs) out.sleepIdleRemainS = 0;
   else out.sleepIdleRemainS = (uint16_t)((slpMs - idleMs) / 1000UL);
@@ -558,7 +558,7 @@ void loop() {
     enterDeepSleepNow();
   }
 
-  if (now - gLastCtrlMs >= CTRL_TICK_MS) {
+  if (elapsedMs((uint32_t)now, (uint32_t)gLastCtrlMs) >= CTRL_TICK_MS) {
     gLastCtrlMs = now;
     touchDsp.tick10ms(now);
     TouchGesture g;
@@ -594,7 +594,7 @@ void loop() {
       && !motion.isManualDriving()
       && !curNet.speedRunning
       && !curNet.apMode) {
-    uint32_t idleMs = now - gLastActivityMs;
+    uint32_t idleMs = elapsedMs((uint32_t)now, (uint32_t)gLastActivityMs);
     uint32_t sleepMs = (uint32_t)gConfig.sleepTimeoutSec * 1000UL;
     if (sleepMs > OLED_DIM_LEAD_MS && idleMs >= (sleepMs - OLED_DIM_LEAD_MS) && idleMs < sleepMs) {
       oledUi.setDimmed(true);
@@ -603,7 +603,7 @@ void loop() {
     }
   }
 
-  if (now - gLastOledMs >= OLED_TICK_MS) {
+  if (elapsedMs((uint32_t)now, (uint32_t)gLastOledMs) >= OLED_TICK_MS) {
     gLastOledMs = now;
     RobotSnapshot snap;
     buildSnapshot(now, curNet, snap);

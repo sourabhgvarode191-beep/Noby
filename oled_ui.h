@@ -44,7 +44,7 @@ public:
   void setGaze(float gx, float gy, uint16_t holdMs = 1200);
   void showToast(const char* msg, uint16_t durMs = 1600);
   void setWakeSplash(unsigned long untilMs) { _wakeSplashUntil = untilMs; }
-  bool isWakeSplashActive(unsigned long now) const { return (long)(_wakeSplashUntil - now) > 0; }
+  bool isWakeSplashActive(unsigned long now) const { return !timeReached((uint32_t)now, (uint32_t)_wakeSplashUntil); }
   uint8_t getWakeSplashPct(unsigned long now) const;
 
   void applyContrast(uint8_t val);
@@ -101,7 +101,7 @@ private:
   void drawAlarmRingPage(unsigned long now, const ClockSnapshot& clk);
   void drawMenuPage();
   void drawChordBar(const RobotSnapshot& snap);
-  void drawToast();
+  void drawToast(unsigned long now);
 };
 
 extern OledUi oledUi;

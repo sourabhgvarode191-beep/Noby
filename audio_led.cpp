@@ -109,7 +109,7 @@ void AudioLed::setSleepLedsOff() {
 void AudioLed::tick10ms(unsigned long now) {
   if (_alarmActive) {
     // Clean pulsing alarm: double-beep every second, always audible
-    unsigned long phase = (now - _alarmStartMs) % 1000UL;
+    unsigned long phase = elapsedMs((uint32_t)now, (uint32_t)_alarmStartMs) % 1000UL;
     uint32_t vol = _cfg ? clampI(_cfg->buzzerVolume, 20, 100) : 80;
     uint32_t duty = map(vol, 10, 100, 120, 511);
     if (phase < 120) {
@@ -122,7 +122,7 @@ void AudioLed::tick10ms(unsigned long now) {
       hwSilence();
     }
   } else if (_toneActive) {
-    if ((long)(now - _toneEndMs) >= 0) {
+    if (timeReached((uint32_t)now, (uint32_t)_toneEndMs)) {
       _toneActive = false;
       hwSilence();
     }
@@ -134,7 +134,7 @@ void AudioLed::tick10ms(unsigned long now) {
 void AudioLed::updateLeds(unsigned long now) {
   LedPattern pat = _basePat;
   if (_ovrPat != LED_PAT_OFF) {
-    if ((long)(now - _ovrUntil) < 0) pat = _ovrPat;
+    if (!timeReached((uint32_t)now, (uint32_t)_ovrUntil)) pat = _ovrPat;
     else _ovrPat = LED_PAT_OFF;
   }
   if (_alarmActive) pat = LED_PAT_ALARM;

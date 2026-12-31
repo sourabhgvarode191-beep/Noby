@@ -245,19 +245,19 @@ void NetDiag::doWanSpeedTest() {
       uint32_t totalBytes = 0;
       uint32_t t0 = millis();
       uint32_t deadline = t0 + 5500;
-      while (millis() < deadline && http.connected() && !_paused) {
+      while (!timeReached((uint32_t)millis(), deadline) && http.connected() && !_paused) {
         int avail = stream->available();
         if (avail > 0) {
           int toRead = avail > (int)sizeof(buf) ? (int)sizeof(buf) : avail;
           int r = stream->readBytes(buf, toRead);
           if (r > 0) totalBytes += (uint32_t)r;
         } else {
-          if (totalBytes >= 131072UL && (millis() - t0 > 700)) break;
+          if (totalBytes >= 131072UL && (elapsedMs((uint32_t)millis(), t0) > 700)) break;
           delay(2);
         }
         if (totalBytes >= 262144UL) break;
       }
-      uint32_t dt = millis() - t0;
+      uint32_t dt = elapsedMs((uint32_t)millis(), t0);
       if (dt > 0 && totalBytes > 0) {
         downMbps = ((float)totalBytes * 8.0f) / ((float)dt * 1000.0f);
       }
@@ -287,9 +287,9 @@ void NetDiag::doWanSpeedTest() {
         sent += w;
       }
       uc.flush();
-      uint32_t dt = millis() - t0;
+      uint32_t dt = elapsedMs((uint32_t)millis(), t0);
       unsigned long dlWait = millis() + 1200;
-      while (millis() < dlWait && !uc.available() && uc.connected()) delay(5);
+      while (!timeReached((uint32_t)millis(), (uint32_t)dlWait) && !uc.available() && uc.connected()) delay(5);
       uc.stop();
       if (dt > 0 && sent > 0) {
         upMbps = ((float)sent * 8.0f) / ((float)dt * 1000.0f);
@@ -321,7 +321,7 @@ void NetDiag::runLoop() {
         doWanSpeedTest();
       }
       uint32_t intervalMs = (_cfg ? (uint32_t)clampI(_cfg->pingIntervalSec, 2, 60) : 5UL) * 1000UL;
-      if (_pingNowReq || (WiFi.status() == WL_CONNECTED && (now - lastPingMs >= intervalMs))) {
+      if (_pingNowReq || (WiFi.status() == WL_CONNECTED && (elapsedMs((uint32_t)now, (uint32_t)lastPingMs) >= intervalMs))) {
         _pingNowReq = false;
         lastPingMs = now;
         doPing();

@@ -111,7 +111,7 @@ void TouchDsp::tick10ms(unsigned long now) {
         _holdBackSent[i] = false;
         pushGesture(TG_PRESS, i, 0);
       } else {
-        uint16_t held = (uint16_t)(now - _pressStart[i]);
+        uint16_t held = (uint16_t)elapsedMs((uint32_t)now, (uint32_t)_pressStart[i]);
         pushGesture(TG_RELEASE, i, held);
         // Only emit tap if not part of an active chord or hold-back
         bool suppress = _lr2sSent || _lr5sSent || _ch2sSent || _holdBackSent[i];
@@ -142,7 +142,7 @@ void TouchDsp::tick10ms(unsigned long now) {
       _tapCount[PL_LEFT] = 0;
       _tapCount[PL_RIGHT] = 0;
     }
-    unsigned long held = now - _lrStartMs;
+    unsigned long held = elapsedMs((uint32_t)now, (uint32_t)_lrStartMs);
     _chordActive = true;
     if (held < TOUCH_CHORD_2S_MS) {
       _chordPct = (uint8_t)((held * 100UL) / TOUCH_CHORD_2S_MS);
@@ -179,7 +179,7 @@ void TouchDsp::tick10ms(unsigned long now) {
       _tapCount[PL_CHEEK] = 0;
       _tapCount[PL_HEAD] = 0;
     }
-    unsigned long held = now - _chStartMs;
+    unsigned long held = elapsedMs((uint32_t)now, (uint32_t)_chStartMs);
     _chordActive = true;
     _chordPct = (uint8_t)clampI((int)((held * 100UL) / TOUCH_CHORD_2S_MS), 0, 100);
     strlcpy(_chordHint, "RESET 2s", sizeof(_chordHint));
@@ -195,16 +195,17 @@ void TouchDsp::tick10ms(unsigned long now) {
 
   // ---- Left Hold 800ms = Back ----
   if (_active[PL_LEFT] && !lrDown && !_holdBackSent[PL_LEFT]) {
-    if ((now - _pressStart[PL_LEFT]) >= TOUCH_BACK_HOLD_MS) {
+    unsigned long held = elapsedMs((uint32_t)now, (uint32_t)_pressStart[PL_LEFT]);
+    if (held >= TOUCH_BACK_HOLD_MS) {
       _holdBackSent[PL_LEFT] = true;
       _tapCount[PL_LEFT] = 0;
-      pushGesture(TG_HOLD_BACK, PL_LEFT, (uint16_t)(now - _pressStart[PL_LEFT]));
+      pushGesture(TG_HOLD_BACK, PL_LEFT, (uint16_t)held);
     }
   }
 
   // ---- Flush Tap / Double-Tap deadlines ----
   for (uint8_t i = 0; i < TOUCH_COUNT; i++) {
-    if (_tapCount[i] > 0 && (long)(now - _tapDeadline[i]) >= 0) {
+    if (_tapCount[i] > 0 && timeReached((uint32_t)now, (uint32_t)_tapDeadline[i])) {
       if (_tapCount[i] >= 2) {
         pushGesture(TG_DOUBLE_TAP, i, 0);
       } else {

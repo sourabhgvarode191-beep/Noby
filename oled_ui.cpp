@@ -112,8 +112,8 @@ void OledUi::showToast(const char* msg, uint16_t durMs) {
 }
 
 uint8_t OledUi::getWakeSplashPct(unsigned long now) const {
-  if ((long)(_wakeSplashUntil - now) <= 0) return 0;
-  unsigned long rem = _wakeSplashUntil - now;
+  if (timeReached((uint32_t)now, (uint32_t)_wakeSplashUntil)) return 0;
+  unsigned long rem = elapsedMs((uint32_t)_wakeSplashUntil, (uint32_t)now);
   if (rem > WAKE_CLOCK_SPLASH_MS) rem = WAKE_CLOCK_SPLASH_MS;
   return (uint8_t)((rem * 100UL) / WAKE_CLOCK_SPLASH_MS);
 }
@@ -206,22 +206,22 @@ void OledUi::drawClockPage(unsigned long now, const ClockSnapshot& clk, const Ne
 
 void OledUi::drawFacePage(unsigned long now, const RobotSnapshot& snap) {
   FaceExpr f = _dimmed ? FACE_SLEEPY : _baseFace;
-  if (!_dimmed && (long)(_ovrUntil - now) > 0) f = _ovrFace;
+  if (!_dimmed && !timeReached((uint32_t)now, (uint32_t)_ovrUntil)) f = _ovrFace;
 
   // Auto blink
-  if (now >= _nextBlink && f == FACE_NEUTRAL) {
+  if (timeReached((uint32_t)now, (uint32_t)_nextBlink) && f == FACE_NEUTRAL) {
     _blinkUntil = now + 135;
-    _nextBlink = now + 2600 + (millis() % 2800);
+    _nextBlink = now + 2600 + (now % 2800);
   }
-  if ((long)(_blinkUntil - now) > 0) f = FACE_BLINK;
+  if (!timeReached((uint32_t)now, (uint32_t)_blinkUntil)) f = FACE_BLINK;
   _curFace = f;
 
   // Gentle curious gaze wander
-  if (now >= _nextWander && (long)(_gazeHoldUntil - now) <= 0) {
+  if (timeReached((uint32_t)now, (uint32_t)_nextWander) && timeReached((uint32_t)now, (uint32_t)_gazeHoldUntil)) {
     int r = (int)((now / 37) % 6);
     _gazeTgtX = (r == 0) ? -5.0f : (r == 1) ? 5.0f : 0.0f;
     _gazeTgtY = (r == 2) ? -2.0f : (r == 3) ? 2.0f : 0.0f;
-    _nextWander = now + 2200 + (millis() % 1800);
+    _nextWander = now + 2200 + (now % 1800);
   }
   _gazeX += (_gazeTgtX - _gazeX) * 0.16f;
   _gazeY += (_gazeTgtY - _gazeY) * 0.16f;
@@ -585,9 +585,9 @@ void OledUi::drawChordBar(const RobotSnapshot& snap) {
   _disp.fillRect(0, 62, (SCREEN_WIDTH * snap.chordPct) / 100, 2, SSD1306_WHITE);
 }
 
-void OledUi::drawToast() {
+void OledUi::drawToast(unsigned long now) {
   if (!_toastActive) return;
-  if ((long)(millis() - _toastUntil) >= 0) {
+  if (timeReached((uint32_t)now, (uint32_t)_toastUntil)) {
     _toastActive = false;
     return;
   }
@@ -636,8 +636,8 @@ void OledUi::tick(unsigned long now, const RobotSnapshot& snap, const NetSummary
 
   // If toast is active (and not ringing an alarm), momentarily REPLACE the whole screen (eyes hidden!)
   if (_page != PAGE_ALARM_RING && _toastActive) {
-    if ((long)(now - _toastUntil) < 0) {
-      drawToast();
+    if (!timeReached((uint32_t)now, (uint32_t)_toastUntil)) {
+      drawToast(now);
       _disp.display();
       return;
     } else {
@@ -664,7 +664,7 @@ void OledUi::tick(unsigned long now, const RobotSnapshot& snap, const NetSummary
   _disp.display();
 
   _frames++;
-  if (now - _fpsWinMs >= 1000UL) {
+  if (elapsedMs((uint32_t)now, (uint32_t)_fpsWinMs) >= 1000UL) {
     _fps = _frames;
     _frames = 0;
     _fpsWinMs = now;

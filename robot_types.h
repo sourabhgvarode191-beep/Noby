@@ -292,3 +292,13 @@ inline float clampF(float v, float lo, float hi) {
 inline int clampI(int v, int lo, int hi) {
   return v < lo ? lo : (v > hi ? hi : v);
 }
+
+// Wrap-safe 32-bit millis() helpers; elapsedMs never underflows if since > now.
+inline uint32_t elapsedMs(uint32_t now, uint32_t since) {
+  int32_t diff = (int32_t)(now - since);
+  return (diff > 0) ? (uint32_t)diff : 0UL;
+}
+
+inline bool timeReached(uint32_t now, uint32_t target) {
+  return (int32_t)(now - target) >= 0;
+}

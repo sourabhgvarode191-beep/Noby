@@ -92,7 +92,7 @@ void MotionEngine::forcePinsLowForSleep() {
 }
 
 void MotionEngine::updateChannel(Channel& ch, uint8_t minPwm, int8_t trimPct, unsigned long now) {
-  if ((long)(now - ch.revCoastUntil) < 0) {
+  if (!timeReached((uint32_t)now, (uint32_t)ch.revCoastUntil)) {
     applyHardware(ch, 0, 0);
     return;
   }
@@ -126,18 +126,18 @@ void MotionEngine::updateChannel(Channel& ch, uint8_t minPwm, int8_t trimPct, un
 
   int mag = abs(ch.curCmd);
   int adj = clampI(mag + trimPct, 1, 100);
-  uint32_t pwm = (now < ch.kickUntil)
+  uint32_t pwm = !timeReached((uint32_t)now, (uint32_t)ch.kickUntil)
     ? (uint32_t)clampI(minPwm + 55, 80, 255)
     : (uint32_t)map(adj, 1, 100, clampI(minPwm, 0, 140), 255);
   applyHardware(ch, wantSign, (uint8_t)pwm);
 }
 
 void MotionEngine::tick10ms(unsigned long now) {
-  if (_manualDriving && (now - _lastManualMs > JOYSTICK_DEADMAN_MS)) {
+  if (_manualDriving && (elapsedMs((uint32_t)now, (uint32_t)_lastManualMs) > JOYSTICK_DEADMAN_MS)) {
     stopAll();
     return;
   }
-  if (_microActive && (long)(now - _microUntilMs) >= 0) {
+  if (_microActive && timeReached((uint32_t)now, (uint32_t)_microUntilMs)) {
     stopAll();
     return;
   }

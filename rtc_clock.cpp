@@ -77,7 +77,7 @@ int64_t RtcClock::getNowEpoch() const {
     gettimeofday(&tv, nullptr);
     int64_t ep = (int64_t)tv.tv_sec;
     if (s_awakeAnchorEp > 0) {
-      int64_t byMillis = s_awakeAnchorEp + (int64_t)((millis() - s_awakeAnchorMs) / 1000UL);
+      int64_t byMillis = s_awakeAnchorEp + (int64_t)(elapsedMs((uint32_t)millis(), (uint32_t)s_awakeAnchorMs) / 1000UL);
       if (byMillis > ep) return byMillis;
     }
     return ep;
@@ -89,7 +89,7 @@ int64_t RtcClock::getNowEpoch() const {
     byRtc = s_anchorEpoch + (int64_t)llround(corrSec);
   }
   // Never freeze while awake even if gettimeofday() briefly jumps during Wi-Fi/SNTP!
-  int64_t byMillis = s_awakeAnchorEp + (int64_t)((millis() - s_awakeAnchorMs) / 1000UL);
+  int64_t byMillis = s_awakeAnchorEp + (int64_t)(elapsedMs((uint32_t)millis(), (uint32_t)s_awakeAnchorMs) / 1000UL);
   int64_t best = (byRtc >= byMillis) ? byRtc : byMillis;
   if (best < s_lastMonoEp) best = s_lastMonoEp;
   return best;
@@ -339,35 +339,39 @@ void RtcClock::tick10ms(unsigned long now, bool& outLapBuzzed, bool& outAlarmTri
   _pendingAlarmTrig = false;
 
   if (_swRunning) {
-    uint32_t dt = (uint32_t)(now - _swLastTickMs);
-    _swLastTickMs = now;
-    _swElapsedMs += dt;
+    uint32_t dt = elapsedMs((uint32_t)now, (uint32_t)_swLastTickMs);
+    if (dt > 0) {
+      _swLastTickMs = now;
+      _swElapsedMs += dt;
+    }
   }
 
   if (_cdRunning) {
-    uint32_t dt = (uint32_t)(now - _cdLastTickMs);
-    _cdLastTickMs = now;
-    if (dt >= _cdRemainMs) {
-      _cdRemainMs = 0;
-      _cdRunning = false;
-      _cdFinished = true;
-      _alarmRinging = true;
-      strlcpy(_alarmLabel, "TIMER DONE", sizeof(_alarmLabel));
-      outAlarmTriggered = true;
-    } else {
-      _cdRemainMs -= dt;
+    uint32_t dt = elapsedMs((uint32_t)now, (uint32_t)_cdLastTickMs);
+    if (dt > 0) {
+      _cdLastTickMs = now;
+      if (dt >= _cdRemainMs) {
+        _cdRemainMs = 0;
+        _cdRunning = false;
+        _cdFinished = true;
+        _alarmRinging = true;
+        strlcpy(_alarmLabel, "TIMER DONE", sizeof(_alarmLabel));
+        outAlarmTriggered = true;
+      } else {
+        _cdRemainMs -= dt;
+      }
     }
   }
 
   static unsigned long lastAlarmCheckMs = 0;
-  if (now - lastAlarmCheckMs >= 500) {
+  if (elapsedMs((uint32_t)now, (uint32_t)lastAlarmCheckMs) >= 500) {
     lastAlarmCheckMs = now;
     int32_t tz = _cfg ? _cfg->tzOffsetSec : DEFAULT_TZ_OFFSET_S;
     checkAlarms(getNowEpoch() + tz);
   }
 
   // Keep awake clock anchor refreshed & persisted every 30s so power drops never lose minutes
-  if (now - s_lastSaveMs >= 30000UL) {
+  if (elapsedMs((uint32_t)now, (uint32_t)s_lastSaveMs) >= 30000UL) {
     s_lastSaveMs = now;
     int64_t cur = getNowEpoch();
     if (cur > 1700000000LL) {

@@ -231,7 +231,7 @@ void BleCtrl::tick(unsigned long now, const RobotSnapshot& snap, const NetSummar
       Serial.println("[BLE] Re-advertising...");
     }
   }
-  if (!_connected || !gTxChar || (now - _lastNotifyMs < 900UL)) return;
+  if (!_connected || !gTxChar || (elapsedMs((uint32_t)now, (uint32_t)_lastNotifyMs) < 900UL)) return;
   _lastNotifyMs = now;
   char buf[192];
   const ClockSnapshot& c = snap.clk;

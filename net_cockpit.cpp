@@ -78,7 +78,7 @@ static void wsSendText(WiFiClient& c, const String& payload) {
 static bool wsHandshake(WiFiClient& c) {
   String key, line;
   unsigned long deadline = millis() + 350;
-  while (millis() < deadline) {
+  while (!timeReached((uint32_t)millis(), (uint32_t)deadline)) {
     if (!c.available()) { delay(1); continue; }
     char ch = (char)c.read();
     if (ch == '\r') continue;
@@ -111,21 +111,21 @@ static int wsReadTextFrame(WiFiClient& c, char* out, size_t maxLen) {
   uint32_t len = b1 & 0x7F;
   if (len == 126) {
     unsigned long dl = millis() + 40;
-    while (c.available() < 2 && millis() < dl) delay(1);
+    while (c.available() < 2 && !timeReached((uint32_t)millis(), (uint32_t)dl)) delay(1);
     if (c.available() < 2) return -1;
     len = ((uint32_t)c.read() << 8) | (uint32_t)c.read();
   } else if (len == 127) return -1;
   uint8_t mask[4] = {0};
   if (masked) {
     unsigned long dl = millis() + 40;
-    while (c.available() < 4 && millis() < dl) delay(1);
+    while (c.available() < 4 && !timeReached((uint32_t)millis(), (uint32_t)dl)) delay(1);
     if (c.available() < 4) return -1;
     c.read(mask, 4);
   }
   if (len >= maxLen) len = maxLen - 1;
   size_t got = 0;
   unsigned long dl = millis() + 80;
-  while (got < len && millis() < dl) {
+  while (got < len && !timeReached((uint32_t)millis(), (uint32_t)dl)) {
     if (c.available()) {
       uint8_t ch = (uint8_t)c.read();
       if (masked) ch ^= mask[got % 4];
@@ -556,7 +556,7 @@ void NetCockpit::setupRoutes() {
   static uint32_t s_upStartMs = 0;
   httpServer.on("/api/speed/up", HTTP_POST, [this]() {
     touchActivity();
-    uint32_t dt = millis() - s_upStartMs;
+    uint32_t dt = elapsedMs((uint32_t)millis(), s_upStartMs);
     if (dt > 0 && s_upBytes > 0) {
       float upMbps = ((float)s_upBytes * 8.0f) / ((float)dt * 1000.0f);
       netDiag.setLanSpeedResult(-1.0f, upMbps);
@@ -624,12 +624,12 @@ void NetCockpit::tick(unsigned long now, const RobotSnapshot& snap) {
   httpServer.handleClient();
   pollWebSockets();
 
-  if (now - _lastTeleMs >= TELEMETRY_TICK_MS) {
+  if (elapsedMs((uint32_t)now, (uint32_t)_lastTeleMs) >= TELEMETRY_TICK_MS) {
     _lastTeleMs = now;
     broadcastTelemetry(snap);
   }
 
-  if (now - _lastStaCheckMs >= 1000UL) {
+  if (elapsedMs((uint32_t)now, (uint32_t)_lastStaCheckMs) >= 1000UL) {
     _lastStaCheckMs = now;
     if (_staConnecting && WiFi.status() == WL_CONNECTED) {
       _staConnecting = false;
@@ -649,7 +649,7 @@ void NetCockpit::tick(unsigned long now, const RobotSnapshot& snap) {
         CommandMsg p{}; p.type = CMD_PING_NOW; sendCmd(p);
         CommandMsg sp{}; sp.type = CMD_SPEEDTEST_WAN; sendCmd(sp);
       }
-    } else if (_staConnecting && (now - _staAttemptStartMs > 10000UL) && !_apMode) {
+    } else if (_staConnecting && (elapsedMs((uint32_t)now, (uint32_t)_staAttemptStartMs) > 10000UL) && !_apMode) {
       // Automatically try next saved Wi-Fi profile!
       _candIdx++;
       if (_candIdx < _candCount) {
@@ -661,7 +661,7 @@ void NetCockpit::tick(unsigned long now, const RobotSnapshot& snap) {
     } else if (!_staConnecting && !_apMode && WiFi.status() != WL_CONNECTED
                && _wifiList && _wifiCount && memoryFs.hasSavedWifi(_wifiList, *_wifiCount)) {
       static unsigned long lastReconnMs = 0;
-      if (now - lastReconnMs >= 15000UL) {
+      if (elapsedMs((uint32_t)now, (uint32_t)lastReconnMs) >= 15000UL) {
         lastReconnMs = now;
         Serial.println("[NET] STA lost — retrying strongest saved Wi-Fi...");
         connectBestSavedWifi();
