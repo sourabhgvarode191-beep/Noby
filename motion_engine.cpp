@@ -1,12 +1,29 @@
 #include "motion_engine.h"
 #include <stdlib.h>
+#ifdef ESP32
+#include <driver/gpio.h>
+#endif
 
 MotionEngine motion;
+
+#ifdef ESP32
+static const gpio_num_t MOTOR_PINS[] = {
+  (gpio_num_t)PWMA_PIN, (gpio_num_t)AIN1_PIN, (gpio_num_t)AIN2_PIN,
+  (gpio_num_t)PWMB_PIN, (gpio_num_t)BIN1_PIN, (gpio_num_t)BIN2_PIN
+};
+#endif
 
 void MotionEngine::begin(const RobotConfig* cfg) {
   _cfg = cfg;
   _chA = { PWMA_PIN, AIN1_PIN, AIN2_PIN, 0, 0, 0, 0, 0, 0, true };
   _chB = { PWMB_PIN, BIN1_PIN, BIN2_PIN, 0, 0, 0, 0, 0, 0, true };
+
+#ifdef ESP32
+  gpio_deep_sleep_hold_dis();
+  for (size_t i = 0; i < sizeof(MOTOR_PINS) / sizeof(MOTOR_PINS[0]); i++) {
+    gpio_hold_dis(MOTOR_PINS[i]);
+  }
+#endif
 
   pinMode(AIN1_PIN, OUTPUT); pinMode(AIN2_PIN, OUTPUT);
   pinMode(BIN1_PIN, OUTPUT); pinMode(BIN2_PIN, OUTPUT);
@@ -77,6 +94,10 @@ void MotionEngine::stopAll() {
   _chB.curCmd = 0;
   _chA.dirSign = 0;
   _chB.dirSign = 0;
+  _chA.kickUntil = 0;
+  _chB.kickUntil = 0;
+  _chA.wasStopped = true;
+  _chB.wasStopped = true;
   applyHardware(_chA, 0, 0);
   applyHardware(_chB, 0, 0);
 }
@@ -85,10 +106,22 @@ void MotionEngine::forcePinsLowForSleep() {
   stopAll();
   ledcWrite(PWMA_PIN, 0);
   ledcWrite(PWMB_PIN, 0);
+#ifdef ESP32
+  ledcDetach(PWMA_PIN);
+  ledcDetach(PWMB_PIN);
+  pinMode(PWMA_PIN, OUTPUT);
+  pinMode(PWMB_PIN, OUTPUT);
+#endif
   digitalWrite(PWMA_PIN, LOW);
   digitalWrite(PWMB_PIN, LOW);
   digitalWrite(AIN1_PIN, LOW); digitalWrite(AIN2_PIN, LOW);
   digitalWrite(BIN1_PIN, LOW); digitalWrite(BIN2_PIN, LOW);
+#ifdef ESP32
+  for (size_t i = 0; i < sizeof(MOTOR_PINS) / sizeof(MOTOR_PINS[0]); i++) {
+    gpio_hold_en(MOTOR_PINS[i]);
+  }
+  gpio_deep_sleep_hold_en();
+#endif
 }
 
 void MotionEngine::updateChannel(Channel& ch, uint8_t minPwm, int8_t trimPct, unsigned long now) {
@@ -113,6 +146,7 @@ void MotionEngine::updateChannel(Channel& ch, uint8_t minPwm, int8_t trimPct, un
   if (ch.dirSign != 0 && wantSign != ch.dirSign) {
     ch.dirSign = 0;
     ch.curCmd = 0;
+    ch.wasStopped = true;
     ch.revCoastUntil = now + MOTOR_REV_DEAD_MS;
     applyHardware(ch, 0, 0);
     return;
