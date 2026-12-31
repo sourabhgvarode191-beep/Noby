@@ -717,7 +717,7 @@ function uploadOta(){
 
 (()=>{
   const joy=$('joy'),knob=$('knob'),R=73;
-  let lastSend=0,pending=null;
+  let lastSend=0,pending=null,lastX=0,lastY=0,keepTimer=null,trailTimer=null,activePtrId=null;
   function pushDrive(x,y){
     if(ws && ws.readyState===1){ws.send(JSON.stringify({c:'drive',x,y}));return;}
     if(driveInFlight){pending={x,y};return;}
@@ -726,25 +726,50 @@ function uploadOta(){
       .catch(()=>{})
       .finally(()=>{driveInFlight=false;if(pending&&joyDragging){const p=pending;pending=null;pushDrive(p.x,p.y);}});
   }
-  function upd(cx,cy){
+  function flushLatest(){
+    if(!joyDragging)return;
+    lastSend=Date.now();
+    if(trailTimer){clearTimeout(trailTimer);trailTimer=null;}
+    pushDrive(lastX,lastY);
+  }
+  function upd(cx,cy,force){
     const rc=joy.getBoundingClientRect();
     let dx=cx-(rc.left+rc.width/2),dy=cy-(rc.top+rc.height/2);
     const len=Math.hypot(dx,dy);
     if(len>R){dx=dx/len*R;dy=dy/len*R;}
     knob.style.left=(R+dx)+'px'; knob.style.top=(R+dy)+'px';
-    const x=Math.round((dx/R)*100),y=Math.round((-dy/R)*100);
-    const now=Date.now();
-    if(now-lastSend>=(isLocalUsb?80:60)){lastSend=now;pushDrive(x,y);}
+    lastX=Math.round((dx/R)*100); lastY=Math.round((-dy/R)*100);
+    const minGap=isLocalUsb?80:60;
+    const elapsed=Date.now()-lastSend;
+    if(force||elapsed>=minGap){
+      flushLatest();
+    }else if(!trailTimer){
+      trailTimer=setTimeout(flushLatest,minGap-elapsed);
+    }
   }
   function end(){
     if(!joyDragging)return;
-    joyDragging=false; pending=null;
+    joyDragging=false; pending=null; activePtrId=null;
+    if(keepTimer){clearInterval(keepTimer);keepTimer=null;}
+    if(trailTimer){clearTimeout(trailTimer);trailTimer=null;}
+    lastX=0; lastY=0;
     knob.style.left=R+'px'; knob.style.top=R+'px';
     sendWs({c:'stop'});
   }
-  joy.addEventListener('pointerdown',e=>{joyDragging=true;joy.setPointerCapture(e.pointerId);upd(e.clientX,e.clientY);});
-  joy.addEventListener('pointermove',e=>{if(joyDragging)upd(e.clientX,e.clientY);});
-  joy.addEventListener('pointerup',end); joy.addEventListener('pointercancel',end);
+  joy.addEventListener('pointerdown',e=>{
+    if(joyDragging)return;
+    joyDragging=true; activePtrId=e.pointerId;
+    try{joy.setPointerCapture(e.pointerId);}catch(_){}
+    upd(e.clientX,e.clientY,true);
+    if(keepTimer)clearInterval(keepTimer);
+    keepTimer=setInterval(()=>{if(joyDragging)flushLatest();},100);
+  });
+  joy.addEventListener('pointermove',e=>{if(joyDragging&&e.pointerId===activePtrId)upd(e.clientX,e.clientY,false);});
+  joy.addEventListener('pointerup',e=>{if(e.pointerId===activePtrId)end();});
+  joy.addEventListener('pointercancel',e=>{if(e.pointerId===activePtrId)end();});
+  joy.addEventListener('lostpointercapture',end);
+  window.addEventListener('blur',end);
+  document.addEventListener('visibilitychange',()=>{if(document.hidden)end();});
 })();
 
 loadCfg(); loadWifi(); loadAlarms(); loadLaps(); connectWs();
