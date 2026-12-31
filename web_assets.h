@@ -646,11 +646,22 @@ async function loadWifi(){
   renderWifi();
 }
 function renderWifi(){
-  $('wifiList').innerHTML=wifiList.map((w,i)=>`<div class="wifi-row">
-    <input value="${(w.ssid||'').replace(/"/g,'&quot;')}" placeholder="Wi-Fi SSID" oninput="wifiList[${i}].ssid=this.value">
-    <input type="password" value="${(w.pass||'').replace(/"/g,'&quot;')}" placeholder="Password" oninput="wifiList[${i}].pass=this.value">
-    <button class="btn red" style="padding:7px 10px" onclick="wifiList.splice(${i},1);renderWifi()">✕</button>
-  </div>`).join('');
+  const root=$('wifiList');
+  root.replaceChildren();
+  wifiList.forEach((w,i)=>{
+    const row=document.createElement('div'); row.className='wifi-row';
+    const inpS=document.createElement('input');
+    inpS.value=w.ssid||''; inpS.placeholder='Wi-Fi SSID';
+    inpS.addEventListener('input',()=>{wifiList[i].ssid=inpS.value;});
+    const inpP=document.createElement('input');
+    inpP.type='password'; inpP.value=w.pass||''; inpP.placeholder='Password';
+    inpP.addEventListener('input',()=>{wifiList[i].pass=inpP.value;});
+    const del=document.createElement('button');
+    del.className='btn red'; del.style.padding='7px 10px'; del.textContent='✕';
+    del.addEventListener('click',()=>{wifiList.splice(i,1);renderWifi();});
+    row.append(inpS,inpP,del);
+    root.appendChild(row);
+  });
 }
 function addWifiRow(){if(wifiList.length>=16)return toast('Max 16 networks');wifiList.push({ssid:'',pass:''});renderWifi();}
 async function saveWifi(){
@@ -698,9 +709,23 @@ async function restoreBackup(){
 });
 
 async function scanWifi(){
-  $('scanRes').innerHTML='<span class="mut">Scanning...</span>';
-  const list=await (await apiFetch('/api/wifi/scan')).json();
-  $('scanRes').innerHTML=list.map(n=>`<button class="btn pill" style="margin:2px;font-size:12px" onclick="pickSsid('${n.ssid.replace(/'/g,"")}')">${n.ssid} <span class="mut">${n.rssi}</span></button>`).join(' ');
+  const box=$('scanRes');
+  box.replaceChildren();
+  const st=document.createElement('span'); st.className='mut'; st.textContent='Scanning...';
+  box.appendChild(st);
+  const r=await apiFetch('/api/wifi/scan');
+  if(!r.ok){st.textContent='Scan failed';return;}
+  const list=await r.json();
+  box.replaceChildren();
+  list.forEach(n=>{
+    const b=document.createElement('button');
+    b.className='btn pill'; b.style.margin='2px'; b.style.fontSize='12px';
+    const name=document.createTextNode((n.ssid||'')+' ');
+    const rssi=document.createElement('span'); rssi.className='mut'; rssi.textContent=String(n.rssi);
+    b.append(name,rssi);
+    b.addEventListener('click',()=>pickSsid(n.ssid||''));
+    box.appendChild(b);
+  });
 }
 function pickSsid(s){
   let ex=wifiList.find(w=>w.ssid===s);
@@ -710,18 +735,28 @@ function pickSsid(s){
 
 async function loadAlarms(){
   alarms=await (await fetch('/api/alarms')).json();
-  $('alarmList').innerHTML=alarms.map((a,i)=>{
+  const root=$('alarmList');
+  root.replaceChildren();
+  alarms.forEach((a,i)=>{
     let h12=a.hour24%12; if(h12===0)h12=12; const pm=a.hour24>=12;
-    return `<div class="alarm-row">
-      <label class="sw"><input type="checkbox" id="ae${i}" ${a.enabled?'checked':''}><span class="tk"></span></label>
-      <input id="ah${i}" type="number" min="1" max="12" value="${h12}" style="width:54px">
-      <span>:</span>
-      <input id="am${i}" type="number" min="0" max="59" value="${String(a.minute).padStart(2,'0')}" style="width:54px">
-      <select id="ap${i}"><option value="0" ${!pm?'selected':''}>AM</option><option value="1" ${pm?'selected':''}>PM</option></select>
-      <input id="al${i}" value="${a.label||('Alarm '+(i+1))}" style="flex:1;min-width:90px">
-      <select id="ad${i}"><option value="127" ${a.daysMask===127?'selected':''}>Daily</option><option value="0" ${a.daysMask===0?'selected':''}>Once</option><option value="62" ${a.daysMask===62?'selected':''}>Wkdays</option></select>
-    </div>`;
-  }).join('');
+    const row=document.createElement('div'); row.className='alarm-row';
+    const sw=document.createElement('label'); sw.className='sw';
+    const en=document.createElement('input'); en.type='checkbox'; en.id='ae'+i; en.checked=!!a.enabled;
+    const tk=document.createElement('span'); tk.className='tk';
+    sw.append(en,tk);
+    const hi=document.createElement('input'); hi.id='ah'+i; hi.type='number'; hi.min='1'; hi.max='12'; hi.value=String(h12); hi.style.width='54px';
+    const colon=document.createElement('span'); colon.textContent=':';
+    const mi=document.createElement('input'); mi.id='am'+i; mi.type='number'; mi.min='0'; mi.max='59'; mi.value=String(a.minute).padStart(2,'0'); mi.style.width='54px';
+    const ap=document.createElement('select'); ap.id='ap'+i;
+    [['0','AM'],['1','PM']].forEach(([v,t])=>{const o=document.createElement('option');o.value=v;o.textContent=t;ap.appendChild(o);});
+    ap.value=pm?'1':'0';
+    const li=document.createElement('input'); li.id='al'+i; li.value=a.label||('Alarm '+(i+1)); li.style.flex='1'; li.style.minWidth='90px';
+    const ds=document.createElement('select'); ds.id='ad'+i;
+    [['127','Daily'],['0','Once'],['62','Wkdays']].forEach(([v,t])=>{const o=document.createElement('option');o.value=v;o.textContent=t;ds.appendChild(o);});
+    ds.value=String(a.daysMask);
+    row.append(sw,hi,colon,mi,ap,li,ds);
+    root.appendChild(row);
+  });
 }
 async function saveAlarms(){
   const out=[0,1,2,3].map(i=>{

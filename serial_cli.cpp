@@ -120,6 +120,9 @@ void SerialCli::execLine(const char* line, const RobotSnapshot& snap, const NetS
 
   if (!strcmp(line, "status")) {
     const ClockSnapshot& c = snap.clk;
+    String escSsid = MemoryFs::jsonEscape(net.ssid);
+    String escSpSt = MemoryFs::jsonEscape(net.speedStatus);
+    String escWk   = MemoryFs::jsonEscape(wakeReasonToName(snap.wakeReason));
     Serial.printf("@@JSON@@{\"h12\":%u,\"min\":%u,\"sec\":%u,\"pm\":%u,\"day\":%u,\"mon\":%u,\"yr\":%u,\"wd\":%u,"
                   "\"ntp\":%u,\"rs\":%.6f,\"err\":%ld,\"sc\":%lu,"
                   "\"swRun\":%u,\"swMs\":%lu,\"swLaps\":%lu,"
@@ -134,11 +137,11 @@ void SerialCli::execLine(const char* line, const RobotSnapshot& snap, const NetS
       c.ntpSynced ? 1 : 0, c.rtcScale, (long)c.lastErrMs, (unsigned long)c.syncCount,
       c.swRunning ? 1 : 0, (unsigned long)c.swElapsedMs, (unsigned long)c.swTotalLaps,
       c.cdRunning ? 1 : 0, (unsigned long)c.cdRemainMs, (unsigned long)c.cdTotalMs,
-      snap.cpuMhz, (unsigned long)snap.freeHeap, snap.sleepIdleRemainS, wakeReasonToName(snap.wakeReason),
-      net.apMode ? 1 : 0, net.staConnected ? 1 : 0, (int)net.rssi, net.ssid,
+      snap.cpuMhz, (unsigned long)snap.freeHeap, snap.sleepIdleRemainS, escWk.c_str(),
+      net.apMode ? 1 : 0, net.staConnected ? 1 : 0, (int)net.rssi, escSsid.c_str(),
       net.staConnected ? net.staIp : net.apIp,
       net.pingOk ? 1 : 0, net.lastPingMs, net.avgPingMs, net.lossPct,
-      net.downMbps, net.upMbps, net.speedStatus,
+      net.downMbps, net.upMbps, escSpSt.c_str(),
       (int)snap.leftCmd, (int)snap.rightCmd, snap.autoRoamEnabled ? 1 : 0,
       snap.roamMovesToday, snap.roamMaxMovesDay, snap.bleEnabled ? 1 : 0, snap.bleConnected ? 1 : 0,
       snap.touchActive[0]?1:0, snap.touchActive[1]?1:0, snap.touchActive[2]?1:0, snap.touchActive[3]?1:0,

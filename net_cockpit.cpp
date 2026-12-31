@@ -490,7 +490,10 @@ String NetCockpit::buildStatusJson(const RobotSnapshot& snap) {
   NetSummary ns;
   getNetSummary(ns);
   const ClockSnapshot& c = snap.clk;
-  char buf[580];
+  String escSsid = MemoryFs::jsonEscape(ns.ssid);
+  String escSpSt = MemoryFs::jsonEscape(ns.speedStatus);
+  String escWk   = MemoryFs::jsonEscape(wakeReasonToName(snap.wakeReason));
+  char buf[768];
   snprintf(buf, sizeof(buf),
     "{\"h12\":%u,\"min\":%u,\"sec\":%u,\"pm\":%u,\"day\":%u,\"mon\":%u,\"yr\":%u,\"wd\":%u,"
     "\"ntp\":%u,\"rs\":%.6f,\"err\":%ld,\"sc\":%lu,"
@@ -506,11 +509,11 @@ String NetCockpit::buildStatusJson(const RobotSnapshot& snap) {
     c.ntpSynced ? 1 : 0, c.rtcScale, (long)c.lastErrMs, (unsigned long)c.syncCount,
     c.swRunning ? 1 : 0, (unsigned long)c.swElapsedMs, (unsigned long)c.swTotalLaps,
     c.cdRunning ? 1 : 0, (unsigned long)c.cdRemainMs, (unsigned long)c.cdTotalMs,
-    snap.cpuMhz, (unsigned long)snap.freeHeap, snap.sleepIdleRemainS, wakeReasonToName(snap.wakeReason),
-    ns.apMode ? 1 : 0, ns.staConnected ? 1 : 0, (int)ns.rssi, ns.ssid,
+    snap.cpuMhz, (unsigned long)snap.freeHeap, snap.sleepIdleRemainS, escWk.c_str(),
+    ns.apMode ? 1 : 0, ns.staConnected ? 1 : 0, (int)ns.rssi, escSsid.c_str(),
     ns.staConnected ? ns.staIp : ns.apIp,
     ns.pingOk ? 1 : 0, ns.lastPingMs, ns.avgPingMs, ns.lossPct,
-    ns.downMbps, ns.upMbps, ns.speedStatus,
+    ns.downMbps, ns.upMbps, escSpSt.c_str(),
     (int)snap.leftCmd, (int)snap.rightCmd, snap.autoRoamEnabled ? 1 : 0,
     snap.roamMovesToday, snap.roamMaxMovesDay, snap.bleEnabled ? 1 : 0, snap.bleConnected ? 1 : 0,
     snap.touchActive[0]?1:0, snap.touchActive[1]?1:0, snap.touchActive[2]?1:0, snap.touchActive[3]?1:0,
