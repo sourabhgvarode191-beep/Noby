@@ -48,6 +48,8 @@ static bool          gAlarmTouchActive = false;
 static bool          gAlarmTouchHandled = false;
 static uint32_t      gAlarmTouchStartMs = 0;
 static bool          gSwPressConsumed[TOUCH_COUNT] = {};
+static MenuActionId  gPendingConfirmAct = MA_NONE;
+static uint32_t      gPendingConfirmUntilMs = 0;
 
 // Autonomous idle tank roam (bounded strictly inside ~15-30 cm) + silent cute phrases
 static unsigned long gNextRoamMs = 0;
@@ -114,6 +116,25 @@ static void enterDeepSleepNow() {
 }
 
 static void applyMenuAction(MenuActionId act, unsigned long now) {
+  bool needsConfirm = (act == MA_SLEEP_NOW || act == MA_FORCE_AP || act == MA_RESET_SW || act == MA_RESET_CD);
+  if (needsConfirm) {
+    bool confirmed = (gPendingConfirmAct == act && !timeReached((uint32_t)now, gPendingConfirmUntilMs));
+    if (!confirmed) {
+      gPendingConfirmAct = act;
+      gPendingConfirmUntilMs = (uint32_t)now + 4000UL;
+      if (act == MA_SLEEP_NOW && rtcClock.swIsRunning()) oledUi.showToast("SW lost! Tap again", 2000);
+      else if (act == MA_SLEEP_NOW) oledUi.showToast("Tap again: Sleep", 1800);
+      else if (act == MA_FORCE_AP)  oledUi.showToast("Tap again: AP", 1800);
+      else if (act == MA_RESET_SW)  oledUi.showToast("Tap again: Rst SW", 1800);
+      else                          oledUi.showToast("Tap again: Rst CD", 1800);
+      markActive(now);
+      return;
+    }
+    gPendingConfirmAct = MA_NONE;
+  } else {
+    gPendingConfirmAct = MA_NONE;
+  }
+
   switch (act) {
     case MA_GO_CLOCK:     oledUi.setPage(PAGE_CLOCK); break;
     case MA_GO_FACE:      oledUi.setPage(PAGE_FACE); break;
@@ -292,13 +313,17 @@ static void handleGesture(const TouchGesture& g, unsigned long now) {
       rtcClock.cdToggle();
       audioLed.pulsePink(160);
     } else if (g.type == TG_TAP && g.plate == PL_HEAD) {
-      // Offline preset cycling: 5m -> 10m -> 20m -> 30m -> 1h
-      gCdPresetIdx = (gCdPresetIdx + 1) % 5;
-      uint8_t mins = CD_PRESETS_MIN[gCdPresetIdx];
-      rtcClock.cdSet(mins / 60, mins % 60, 0);
-      char tbuf[16];
-      snprintf(tbuf, sizeof(tbuf), mins >= 60 ? "Set: 1 Hour" : "Set: %u min", mins);
-      oledUi.showToast(tbuf, 1100);
+      if (rtcClock.cdIsRunning()) {
+        oledUi.showToast("Pause timer first", 1200);
+      } else {
+        // Offline preset cycling: 5m -> 10m -> 20m -> 30m -> 1h
+        gCdPresetIdx = (gCdPresetIdx + 1) % 5;
+        uint8_t mins = CD_PRESETS_MIN[gCdPresetIdx];
+        rtcClock.cdSet(mins / 60, mins % 60, 0);
+        char tbuf[16];
+        snprintf(tbuf, sizeof(tbuf), mins >= 60 ? "Set: 1 Hour" : "Set: %u min", mins);
+        oledUi.showToast(tbuf, 1100);
+      }
     } else if (g.type == TG_TAP && g.plate == PL_LEFT) {
       oledUi.setPage(PAGE_STOPWATCH);
     } else if (g.type == TG_TAP && g.plate == PL_RIGHT) {

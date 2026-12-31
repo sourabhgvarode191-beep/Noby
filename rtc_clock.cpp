@@ -29,6 +29,7 @@ RTC_DATA_ATTR static int64_t  s_awakeSecSinceSync    = 0;
 RTC_DATA_ATTR static bool     s_snoozeActive         = false;
 RTC_DATA_ATTR static int64_t  s_snoozeEpoch          = 0;
 RTC_DATA_ATTR static char     s_snoozeLabel[16]      = {0};
+RTC_DATA_ATTR static int64_t  s_cdWakeEpoch          = 0;
 
 static const uint32_t ALARM_AUTO_STOP_MS  = 60000UL;
 static const int64_t  ALARM_LATE_WINDOW_S = 180LL;
@@ -82,6 +83,7 @@ void RtcClock::begin(const RobotConfig* cfg, AlarmItem alarms[MAX_ALARMS]) {
     s_snoozeActive         = false;
     s_snoozeEpoch          = 0;
     s_snoozeLabel[0]       = '\0';
+    s_cdWakeEpoch          = 0;
 
     ClockPersist cp;
     if (memoryFs.loadClockPersist(cp)) {
@@ -122,6 +124,11 @@ void RtcClock::prepareForSleep() {
   int64_t awakeDtUs = timerNowUs() - s_awakeAnchorTimerUs;
   s_sleepAwakeSecAtEnter = s_awakeSecSinceSync + (awakeDtUs > 0 ? (awakeDtUs / 1000000LL) : 0LL);
   s_sleepValid = true;
+  if (_cdRunning && _cdRemainMs > 0) {
+    s_cdWakeEpoch = nowEp + (int64_t)((_cdRemainMs + 999UL) / 1000UL);
+  } else {
+    s_cdWakeEpoch = 0;
+  }
 }
 
 void RtcClock::reloadAlarms(const AlarmItem alarms[MAX_ALARMS]) {
@@ -323,6 +330,10 @@ int64_t RtcClock::secondsUntilNextAlarm() const {
 
 uint64_t RtcClock::getNextAlarmWakeUs() const {
   int64_t secs = secondsUntilNextAlarm();
+  if (s_cdWakeEpoch > 0) {
+    int64_t cdSecs = s_cdWakeEpoch - getNowEpoch();
+    if (cdSecs > 0 && (secs <= 0 || cdSecs < secs)) secs = cdSecs;
+  }
   if (secs <= 0) return 0;
   // Wake right on time (handleTimerWake re-checks real epoch and sleeps again if early)
   int64_t wakeS = (secs > 2) ? (secs - 1) : secs;
@@ -382,6 +393,24 @@ bool RtcClock::handleTimerWake(bool& outShouldResleep) {
 
   if (localEp < 1700000000LL) {
     return false;
+  }
+
+  // Check countdown wake scheduled before sleep
+  if (s_cdWakeEpoch > 0) {
+    int64_t diff = nowUtc - s_cdWakeEpoch;
+    if (diff >= 0 && diff <= ALARM_LATE_WINDOW_S) {
+      s_cdWakeEpoch = 0;
+      _cdRemainMs = 0;
+      _cdRunning = false;
+      _cdFinished = true;
+      _alarmRinging = true;
+      _alarmRingStartMs = (uint32_t)millis();
+      strlcpy(_alarmLabel, "TIMER DONE", sizeof(_alarmLabel));
+      _pendingAlarmTrig = true;
+      return true;
+    } else if (diff > ALARM_LATE_WINDOW_S) {
+      s_cdWakeEpoch = 0;
+    }
   }
 
   // Check snooze first
