@@ -151,6 +151,11 @@ static void applyMenuAction(MenuActionId act, unsigned long now) {
 static void handleGesture(const TouchGesture& g, unsigned long now) {
   if (g.type == TG_PRESS || g.type == TG_RELEASE) {
     if (g.type == TG_PRESS) {
+      if (g.plate < TOUCH_COUNT) {
+        Serial.printf("[TOUCH] press %s (GPIO %u) raw=%u base=%u\n",
+                      plateToName(g.plate), (unsigned)TOUCH_PINS[g.plate],
+                      (unsigned)touchDsp.getRaw(g.plate), (unsigned)touchDsp.getBase(g.plate));
+      }
       markActive(now);
       if (gConfig.pinkLedOnTouch) audioLed.pulsePink(240); // Pink LED on EVERY touch!
       if (motion.isMicroActive()) motion.stopAll();
