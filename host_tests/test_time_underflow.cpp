@@ -7,6 +7,7 @@
 #include "rtc_clock.h"
 
 uint32_t g_mock_millis = 1000;
+int64_t g_mock_timer_us = 0;
 uint16_t g_mock_touch[40] = {};
 MockLittleFS LittleFS;
 

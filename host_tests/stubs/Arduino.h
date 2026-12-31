@@ -34,8 +34,16 @@ static inline size_t noby_strlcpy(char* dst, const char* src, size_t siz) {
 #endif
 
 extern uint32_t g_mock_millis;
+typedef int portMUX_TYPE;
+#define portMUX_INITIALIZER_UNLOCKED 0
+#define portENTER_CRITICAL(m) ((void)(m))
+#define portEXIT_CRITICAL(m)  ((void)(m))
+static inline void (*&nobyDelayHook())(unsigned long) {
+  static void (*hook)(unsigned long) = nullptr;
+  return hook;
+}
 static inline unsigned long millis() { return g_mock_millis; }
-static inline void delay(unsigned long) {}
+static inline void delay(unsigned long ms) { if (nobyDelayHook()) nobyDelayHook()(ms); }
 static inline void delayMicroseconds(unsigned int) {}
 static inline void pinMode(uint8_t, uint8_t) {}
 static inline void digitalWrite(uint8_t, uint8_t) {}

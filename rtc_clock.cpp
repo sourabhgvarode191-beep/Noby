@@ -2,33 +2,51 @@
 #include <sys/time.h>
 #include <time.h>
 #include <WiFi.h>
+#include <esp_sntp.h>
+#include <esp_timer.h>
 #include <string.h>
 #include <math.h>
 
 RtcClock rtcClock;
 
 // ---- Survives ESP32 Deep Sleep (RTC Slow Memory) ----
-#define RTC_STATE_MAGIC 0x4E423331UL  // "NB31"
-RTC_DATA_ATTR static uint32_t s_rtcMagic     = 0;
-RTC_DATA_ATTR static bool     s_hasAnchor    = false;
-RTC_DATA_ATTR static int64_t  s_anchorEpoch  = 0;     // UTC epoch at anchor
-RTC_DATA_ATTR static int64_t  s_anchorSysUs  = 0;     // raw gettimeofday() us at anchor
-RTC_DATA_ATTR static int64_t  s_lastNtpEpoch = 0;     // pure NTP epoch for drift math
-RTC_DATA_ATTR static int64_t  s_lastMonoEp   = 0;     // strictly monotonic guard
-RTC_DATA_ATTR static double   s_rtcScale     = 1.0;   // learned drift multiplier
-RTC_DATA_ATTR static uint32_t s_syncCount    = 0;
-RTC_DATA_ATTR static int32_t  s_lastErrMs    = 0;
-RTC_DATA_ATTR static bool     s_ntpSynced    = false;
-RTC_DATA_ATTR static bool     s_snoozeActive = false;
-RTC_DATA_ATTR static int64_t  s_snoozeEpoch  = 0;
-RTC_DATA_ATTR static char     s_snoozeLabel[16] = {0};
+#define RTC_STATE_MAGIC 0x4E423335UL  // "NB35"
+RTC_DATA_ATTR static uint32_t s_rtcMagic             = 0;
+RTC_DATA_ATTR static bool     s_hasAnchor            = false;
+RTC_DATA_ATTR static int64_t  s_anchorEpoch          = 0;   // UTC epoch at wake/sync anchor
+RTC_DATA_ATTR static int64_t  s_lastNtpEpoch         = 0;   // pure NTP epoch for sleep drift math
+RTC_DATA_ATTR static int64_t  s_lastMonoEp           = 0;   // strictly monotonic guard
+RTC_DATA_ATTR static double   s_rtcScale             = 1.0; // learned DEEP-SLEEP RC oscillator scale only
+RTC_DATA_ATTR static uint32_t s_syncCount            = 0;
+RTC_DATA_ATTR static int32_t  s_lastErrMs            = 0;
+RTC_DATA_ATTR static bool     s_ntpSynced            = false;
+RTC_DATA_ATTR static bool     s_sleepValid           = false;
+RTC_DATA_ATTR static int64_t  s_sleepEnterSysUs      = 0;
+RTC_DATA_ATTR static int64_t  s_sleepEnterEpoch      = 0;
+RTC_DATA_ATTR static int64_t  s_sleepAwakeSecAtEnter = 0;
+RTC_DATA_ATTR static int64_t  s_sleepRawUsSinceSync  = 0;
+RTC_DATA_ATTR static int64_t  s_awakeSecSinceSync    = 0;
+RTC_DATA_ATTR static bool     s_snoozeActive         = false;
+RTC_DATA_ATTR static int64_t  s_snoozeEpoch          = 0;
+RTC_DATA_ATTR static char     s_snoozeLabel[16]      = {0};
 
 static const uint32_t ALARM_AUTO_STOP_MS  = 60000UL;
 static const int64_t  ALARM_LATE_WINDOW_S = 180LL;
 
-static unsigned long s_awakeAnchorMs = 0;
-static int64_t       s_awakeAnchorEp = 0;
-static unsigned long s_lastSaveMs    = 0;
+static int64_t       s_awakeAnchorTimerUs = 0;
+static int64_t       s_awakeAnchorEp      = 0;
+static unsigned long s_lastSaveMs         = 0;
+static bool          s_sntpCbRegistered   = false;
+static portMUX_TYPE  s_ntpMux             = portMUX_INITIALIZER_UNLOCKED;
+static volatile bool     s_cbPending      = false;
+static volatile uint32_t s_cbSeq          = 0;
+static volatile int64_t  s_cbEpoch        = 0;
+static volatile int64_t  s_cbTimerUs      = 0;
+
+static void nobySntpNotifyCb(struct timeval* tv) {
+  if (!tv || tv->tv_sec <= 1700000000) return;
+  rtcClock.onNtpSyncTime((int64_t)tv->tv_sec, esp_timer_get_time());
+}
 
 int64_t RtcClock::sysNowUs() const {
   struct timeval tv;
@@ -36,25 +54,34 @@ int64_t RtcClock::sysNowUs() const {
   return (int64_t)tv.tv_sec * 1000000LL + (int64_t)tv.tv_usec;
 }
 
+int64_t RtcClock::timerNowUs() const {
+  return esp_timer_get_time();
+}
+
 void RtcClock::begin(const RobotConfig* cfg, AlarmItem alarms[MAX_ALARMS]) {
   _cfg = cfg;
   _alarms = alarms;
 
   if (s_rtcMagic != RTC_STATE_MAGIC) {
-    // Cold boot / battery drop — restore learned drift & last saved clock from LittleFS
-    s_rtcMagic     = RTC_STATE_MAGIC;
-    s_hasAnchor    = false;
-    s_anchorEpoch  = 0;
-    s_anchorSysUs  = 0;
-    s_lastNtpEpoch = 0;
-    s_lastMonoEp   = 0;
-    s_rtcScale     = 1.0;
-    s_syncCount    = 0;
-    s_lastErrMs    = 0;
-    s_ntpSynced    = false;
-    s_snoozeActive = false;
-    s_snoozeEpoch  = 0;
-    s_snoozeLabel[0] = '\0';
+    // Cold boot / battery drop — restore learned deep-sleep drift & last saved clock from LittleFS
+    s_rtcMagic             = RTC_STATE_MAGIC;
+    s_hasAnchor            = false;
+    s_anchorEpoch          = 0;
+    s_lastNtpEpoch         = 0;
+    s_lastMonoEp           = 0;
+    s_rtcScale             = 1.0;
+    s_syncCount            = 0;
+    s_lastErrMs            = 0;
+    s_ntpSynced            = false;
+    s_sleepValid           = false;
+    s_sleepEnterSysUs      = 0;
+    s_sleepEnterEpoch      = 0;
+    s_sleepAwakeSecAtEnter = 0;
+    s_sleepRawUsSinceSync  = 0;
+    s_awakeSecSinceSync    = 0;
+    s_snoozeActive         = false;
+    s_snoozeEpoch          = 0;
+    s_snoozeLabel[0]       = '\0';
 
     ClockPersist cp;
     if (memoryFs.loadClockPersist(cp)) {
@@ -65,15 +92,36 @@ void RtcClock::begin(const RobotConfig* cfg, AlarmItem alarms[MAX_ALARMS]) {
       int64_t bestEp = (cp.lastSavedEpoch > cp.lastNtpEpoch) ? cp.lastSavedEpoch : cp.lastNtpEpoch;
       if (bestEp > 1700000000LL) {
         s_anchorEpoch = bestEp;
-        s_anchorSysUs = sysNowUs();
         s_lastMonoEp  = bestEp;
         s_hasAnchor   = true;
       }
     }
+  } else if (s_sleepValid && s_hasAnchor) {
+    // Woke from deep sleep: apply learned RC-oscillator drift scale strictly to deep-sleep time!
+    int64_t rawSleepUs = sysNowUs() - s_sleepEnterSysUs;
+    if (rawSleepUs > 0) {
+      double corrSec = ((double)rawSleepUs / 1000000.0) * s_rtcScale;
+      s_anchorEpoch = s_sleepEnterEpoch + (int64_t)llround(corrSec);
+      if (s_anchorEpoch < s_lastMonoEp) s_anchorEpoch = s_lastMonoEp;
+      s_lastMonoEp = s_anchorEpoch;
+      s_sleepRawUsSinceSync += rawSleepUs;
+      s_awakeSecSinceSync = s_sleepAwakeSecAtEnter;
+    }
+    s_sleepValid = false;
   }
-  s_awakeAnchorMs = millis();
-  s_awakeAnchorEp = getNowEpoch();
-  s_lastSaveMs    = millis();
+
+  s_awakeAnchorTimerUs = timerNowUs();
+  s_awakeAnchorEp      = s_hasAnchor ? s_anchorEpoch : (sysNowUs() / 1000000LL);
+  s_lastSaveMs         = millis();
+}
+
+void RtcClock::prepareForSleep() {
+  int64_t nowEp = getNowEpoch();
+  s_sleepEnterSysUs = sysNowUs();
+  s_sleepEnterEpoch = nowEp;
+  int64_t awakeDtUs = timerNowUs() - s_awakeAnchorTimerUs;
+  s_sleepAwakeSecAtEnter = s_awakeSecSinceSync + (awakeDtUs > 0 ? (awakeDtUs / 1000000LL) : 0LL);
+  s_sleepValid = true;
 }
 
 void RtcClock::reloadAlarms(const AlarmItem alarms[MAX_ALARMS]) {
@@ -86,36 +134,87 @@ int64_t RtcClock::getNowEpoch() const {
   if (!s_hasAnchor) {
     struct timeval tv;
     gettimeofday(&tv, nullptr);
-    int64_t ep = (int64_t)tv.tv_sec;
-    if (s_awakeAnchorEp > 0) {
-      int64_t byMillis = s_awakeAnchorEp + (int64_t)(elapsedMs((uint32_t)millis(), (uint32_t)s_awakeAnchorMs) / 1000UL);
-      if (byMillis > ep) return byMillis;
-    }
-    return ep;
+    return (int64_t)tv.tv_sec;
   }
-  int64_t rawUs = sysNowUs() - s_anchorSysUs;
-  int64_t byRtc = s_anchorEpoch;
-  if (rawUs > 0) {
-    double corrSec = ((double)rawUs / 1000000.0) * s_rtcScale;
-    byRtc = s_anchorEpoch + (int64_t)llround(corrSec);
-  }
-  // Never freeze while awake even if gettimeofday() briefly jumps during Wi-Fi/SNTP!
-  int64_t byMillis = s_awakeAnchorEp + (int64_t)(elapsedMs((uint32_t)millis(), (uint32_t)s_awakeAnchorMs) / 1000UL);
-  int64_t best = (byRtc >= byMillis) ? byRtc : byMillis;
-  if (best < s_lastMonoEp) best = s_lastMonoEp;
-  return best;
+  // While awake, advance strictly from monotonic XTAL timer (immune to SNTP settimeofday jumps
+  // and completely separated from deep-sleep RC oscillator drift scaling).
+  int64_t dtUs = timerNowUs() - s_awakeAnchorTimerUs;
+  int64_t ep = s_awakeAnchorEp + (dtUs > 0 ? (dtUs / 1000000LL) : 0LL);
+  if (ep < s_lastMonoEp) ep = s_lastMonoEp;
+  return ep;
 }
 
 void RtcClock::setEpochManual(int64_t utcEpoch) {
   if (utcEpoch < 1700000000LL) return;
-  s_anchorEpoch   = utcEpoch;
-  s_anchorSysUs   = sysNowUs();
-  s_lastMonoEp    = utcEpoch;
-  s_hasAnchor     = true;
-  s_awakeAnchorMs = millis();
-  s_awakeAnchorEp = utcEpoch;
+  s_anchorEpoch        = utcEpoch;
+  s_lastMonoEp         = utcEpoch;
+  s_hasAnchor          = true;
+  s_awakeAnchorTimerUs = timerNowUs();
+  s_awakeAnchorEp      = utcEpoch;
+  s_sleepRawUsSinceSync = 0;
+  s_awakeSecSinceSync   = 0;
   struct timeval tv = { (time_t)utcEpoch, 0 };
   settimeofday(&tv, nullptr);
+  savePersist();
+}
+
+void RtcClock::onNtpSyncTime(int64_t utcEpoch, int64_t timerUs) {
+  if (utcEpoch <= 1700000000LL) return;
+  portENTER_CRITICAL(&s_ntpMux);
+  s_cbEpoch = utcEpoch;
+  s_cbTimerUs = timerUs;
+  s_cbSeq++;
+  s_cbPending = true;
+  portEXIT_CRITICAL(&s_ntpMux);
+}
+
+void RtcClock::applyPendingNtpSync() {
+  bool pending = false;
+  int64_t ntpEpoch = 0;
+  int64_t cbTimerUs = 0;
+  portENTER_CRITICAL(&s_ntpMux);
+  if (s_cbPending) {
+    pending = true;
+    ntpEpoch = s_cbEpoch;
+    cbTimerUs = s_cbTimerUs;
+    s_cbPending = false;
+  }
+  portEXIT_CRITICAL(&s_ntpMux);
+  if (!pending || ntpEpoch <= 1700000000LL) return;
+
+  // Compute prediction at callback instant using XTAL awake anchor (not affected by settimeofday)
+  int64_t dtSinceAnchorUs = cbTimerUs - s_awakeAnchorTimerUs;
+  int64_t predAtCb = s_awakeAnchorEp + (dtSinceAnchorUs > 0 ? (dtSinceAnchorUs / 1000000LL) : 0LL);
+
+  if (s_hasAnchor && s_ntpSynced && s_lastNtpEpoch > 1700000000LL) {
+    s_lastErrMs = (int32_t)llround(((double)predAtCb - (double)ntpEpoch) * 1000.0);
+
+    // Update s_rtcScale strictly from accumulated DEEP-SLEEP RC oscillator intervals
+    if (s_sleepRawUsSinceSync >= 60000000LL) {
+      double awakeSec = (double)s_awakeSecSinceSync + (dtSinceAnchorUs > 0 ? (double)dtSinceAnchorUs / 1000000.0 : 0.0);
+      double totalRealSec = (double)(ntpEpoch - s_lastNtpEpoch);
+      double trueSleepSec = totalRealSec - awakeSec;
+      double rawSleepSec  = (double)s_sleepRawUsSinceSync / 1000000.0;
+      if (trueSleepSec >= 60.0 && rawSleepSec >= 60.0) {
+        double measuredScale = trueSleepSec / rawSleepSec;
+        if (measuredScale > 0.90 && measuredScale < 1.10) {
+          double alpha = (s_syncCount < 4) ? 0.35 : 0.20;
+          s_rtcScale = s_rtcScale * (1.0 - alpha) + measuredScale * alpha;
+        }
+      }
+    }
+  }
+
+  s_anchorEpoch         = ntpEpoch;
+  s_lastNtpEpoch        = ntpEpoch;
+  s_lastMonoEp          = ntpEpoch;
+  s_awakeAnchorEp       = ntpEpoch;
+  s_awakeAnchorTimerUs  = cbTimerUs;
+  s_sleepRawUsSinceSync = 0;
+  s_awakeSecSinceSync   = 0;
+  s_hasAnchor           = true;
+  s_ntpSynced           = true;
+  s_syncCount++;
   savePersist();
 }
 
@@ -123,54 +222,30 @@ bool RtcClock::syncFromNtp(const char* server) {
   if (WiFi.status() != WL_CONNECTED) return false;
   const char* srv = (server && server[0]) ? server : DEFAULT_NTP_SERVER;
 
-  // Snapshot our current RTC prediction BEFORE configTime() modifies gettimeofday()!
-  int64_t predBefore = getNowEpoch();
-  int64_t preUs      = sysNowUs();
-  bool hadAnchor     = s_hasAnchor && s_ntpSynced;
+  if (!s_sntpCbRegistered) {
+    sntp_set_time_sync_notification_cb(nobySntpNotifyCb);
+    s_sntpCbRegistered = true;
+  }
+
+  portENTER_CRITICAL(&s_ntpMux);
+  uint32_t seqBefore = s_cbSeq;
+  portEXIT_CRITICAL(&s_ntpMux);
 
   configTime(0, 0, srv, DEFAULT_NTP_FALLBACK);
 
-  struct tm tinfo;
-  bool got = false;
-  for (int i = 0; i < 20; i++) {
-    if (getLocalTime(&tinfo, 250)) {
-      time_t nowSec = time(nullptr);
-      if (nowSec > 1700000000) {
-        int64_t ntpEpoch = (int64_t)nowSec;
-        int64_t nowUs    = sysNowUs();
-
-        if (hadAnchor && s_lastNtpEpoch > 1700000000LL) {
-          double rawElapsedSec  = (double)(preUs - s_anchorSysUs) / 1000000.0;
-          double realElapsedSec = (double)(ntpEpoch - s_lastNtpEpoch);
-          s_lastErrMs = (int32_t)llround(((double)predBefore - (double)ntpEpoch) * 1000.0);
-
-          if (rawElapsedSec >= 30.0 && realElapsedSec >= 30.0) {
-            double measuredScale = realElapsedSec / rawElapsedSec;
-            if (measuredScale > 0.90 && measuredScale < 1.10) {
-              double alpha = (s_syncCount < 4) ? 0.35 : 0.20;
-              s_rtcScale = s_rtcScale * (1.0 - alpha) + measuredScale * alpha;
-            }
-          }
-        }
-
-        s_anchorEpoch   = ntpEpoch;
-        s_lastNtpEpoch  = ntpEpoch;
-        s_anchorSysUs   = nowUs;
-        s_lastMonoEp    = ntpEpoch;
-        s_awakeAnchorMs = millis();
-        s_awakeAnchorEp = ntpEpoch;
-        s_hasAnchor     = true;
-        s_ntpSynced     = true;
-        s_syncCount++;
-
-        savePersist();
-        got = true;
-        break;
-      }
+  // Accept sync strictly when SNTP notification callback fires (never trust getLocalTime alone!)
+  uint32_t startMs = (uint32_t)millis();
+  while (elapsedMs((uint32_t)millis(), startMs) < 6000UL) {
+    portENTER_CRITICAL(&s_ntpMux);
+    uint32_t curSeq = s_cbSeq;
+    portEXIT_CRITICAL(&s_ntpMux);
+    if (curSeq != seqBefore) {
+      applyPendingNtpSync();
+      return true;
     }
-    delay(120);
+    delay(100);
   }
-  return got;
+  return false;
 }
 
 void RtcClock::savePersist() {
@@ -462,6 +537,8 @@ void RtcClock::tick10ms(unsigned long now, bool& outLapBuzzed, bool& outAlarmTri
   _pendingAlarmTrig = false;
   if (outAlarmAutoStopped) *outAlarmAutoStopped = false;
 
+  applyPendingNtpSync();
+
   if (_alarmRinging && elapsedMs((uint32_t)now, _alarmRingStartMs) >= ALARM_AUTO_STOP_MS) {
     stopAlarm();
     if (outAlarmAutoStopped) *outAlarmAutoStopped = true;
@@ -506,8 +583,6 @@ void RtcClock::tick10ms(unsigned long now, bool& outLapBuzzed, bool& outAlarmTri
     int64_t cur = getNowEpoch();
     if (cur > 1700000000LL) {
       s_lastMonoEp = cur;
-      s_awakeAnchorEp = cur;
-      s_awakeAnchorMs = now;
       savePersist();
     }
   }

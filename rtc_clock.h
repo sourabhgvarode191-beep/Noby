@@ -18,6 +18,8 @@ public:
   int64_t getNowEpoch() const;
   void    setEpochManual(int64_t utcEpoch);
   bool    syncFromNtp(const char* server);
+  void    onNtpSyncTime(int64_t utcEpoch, int64_t timerUs);
+  void    prepareForSleep();
   void    savePersist();
   void    snapshot(ClockSnapshot& out) const;
 
@@ -90,8 +92,10 @@ private:
   bool _pendingAlarmTrig = false;
 
   void checkAlarms(int64_t localEpoch);
+  void applyPendingNtpSync();
   void computeNextAlarm(int64_t localEpoch, bool& found, uint8_t& h12, uint8_t& min, bool& pm, int64_t& secsOut) const;
   int64_t sysNowUs() const;
+  int64_t timerNowUs() const;
 };
 
 extern RtcClock rtcClock;

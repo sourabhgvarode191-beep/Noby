@@ -95,6 +95,7 @@ static void enterDeepSleepNow() {
   oledUi.powerOffForSleep();
   bleCtrl.shutdownForSleep();
   if (gNetTaskStarted) netCockpit.shutdownWifiForSleep();
+  rtcClock.prepareForSleep();
   rtcClock.savePersist();
 
   touchDsp.configureDeepSleepWakeup();
