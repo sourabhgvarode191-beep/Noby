@@ -641,8 +641,8 @@ void OledUi::tick(unsigned long now, const RobotSnapshot& snap, const NetSummary
   if (!_ok || _off) return;
   if (_cfg && !_dimmed) applyContrast(_cfg->oledContrast);
 
-  // If toast is active (and not ringing an alarm), momentarily REPLACE the whole screen (eyes hidden!)
-  if (_page != PAGE_ALARM_RING && _toastActive) {
+  // If toast is active (and not ringing an alarm or showing a chord bar), replace the whole screen
+  if (_page != PAGE_ALARM_RING && _toastActive && !snap.chordActive) {
     if (!timeReached((uint32_t)now, (uint32_t)_toastUntil)) {
       drawToast(now);
       _disp.display();

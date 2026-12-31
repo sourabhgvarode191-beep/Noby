@@ -52,10 +52,12 @@ private:
 
   // Chords
   unsigned long _lrStartMs = 0;
-  bool          _lr2sSent  = false;
+  unsigned long _lrLastHeldMs = 0;
+  bool          _lrArmed2s = false;
   bool          _lr5sSent  = false;
   unsigned long _chStartMs = 0;
   bool          _ch2sSent  = false;
+  bool          _chordSuppressAll = false;
   bool          _chordActive = false;
   uint8_t       _chordPct    = 0;
   char          _chordHint[16] = {0};

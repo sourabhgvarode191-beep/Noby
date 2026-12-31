@@ -181,7 +181,7 @@ void TouchDsp::tick10ms(unsigned long now) {
         uint16_t held = (uint16_t)elapsedMs((uint32_t)now, (uint32_t)_pressStart[i]);
         pushGesture(TG_RELEASE, i, held);
         // Emit TG_TAP immediately on release (no 340ms multi-tap delay)
-        bool suppress = _lr2sSent || _lr5sSent || _ch2sSent || _holdBackSent[i];
+        bool suppress = _chordSuppressAll || _lrArmed2s || _lr5sSent || _ch2sSent || _holdBackSent[i];
         if (!suppress && held <= TOUCH_TAP_MAX_MS) {
           pushGesture(TG_TAP, i, held);
         }
@@ -208,7 +208,7 @@ void TouchDsp::tick10ms(unsigned long now) {
     }
   }
 
-  // ---- Chord 1: Left + Right (2s = Wi-Fi Connect, 5s = Force Setup AP) ----
+  // ---- Chord 1: Left + Right (release 2..5s = Wi-Fi Connect, hold 5s = Force Setup AP) ----
   bool lrDown = _active[PL_LEFT] && _active[PL_RIGHT];
   _chordActive = false;
   _chordPct = 0;
@@ -217,37 +217,39 @@ void TouchDsp::tick10ms(unsigned long now) {
   if (lrDown) {
     if (_lrStartMs == 0) {
       _lrStartMs = now;
-      _lr2sSent = false;
+      _lrLastHeldMs = 0;
+      _lrArmed2s = false;
       _lr5sSent = false;
+      _chordSuppressAll = true;
       _tapCount[PL_LEFT] = 0;
       _tapCount[PL_RIGHT] = 0;
     }
     unsigned long held = elapsedMs((uint32_t)now, (uint32_t)_lrStartMs);
+    _lrLastHeldMs = held;
     _chordActive = true;
+    _chordSuppressAll = true;
     if (held < TOUCH_CHORD_2S_MS) {
       _chordPct = (uint8_t)((held * 100UL) / TOUCH_CHORD_2S_MS);
       strlcpy(_chordHint, "WIFI 2s...", sizeof(_chordHint));
     } else if (held < TOUCH_CHORD_5S_MS) {
-      if (!_lr2sSent) {
-        _lr2sSent = true;
-        pushGesture(TG_CONNECT_WIFI, (1 << PL_LEFT) | (1 << PL_RIGHT), (uint16_t)held);
-      }
+      _lrArmed2s = true;
       _chordPct = (uint8_t)(((held - TOUCH_CHORD_2S_MS) * 100UL) / (TOUCH_CHORD_5S_MS - TOUCH_CHORD_2S_MS));
-      strlcpy(_chordHint, "SETUP AP 5s", sizeof(_chordHint));
+      strlcpy(_chordHint, "REL:WIFI 5s:AP", sizeof(_chordHint));
     } else {
       if (!_lr5sSent) {
         _lr5sSent = true;
+        _lrArmed2s = false;
         pushGesture(TG_FORCE_AP, (1 << PL_LEFT) | (1 << PL_RIGHT), (uint16_t)held);
       }
       _chordPct = 100;
       strlcpy(_chordHint, "SETUP AP!", sizeof(_chordHint));
     }
   } else {
-    _lrStartMs = 0;
-    if (!_active[PL_LEFT] && !_active[PL_RIGHT]) {
-      _lr2sSent = false;
-      _lr5sSent = false;
+    if (_lrArmed2s && !_lr5sSent) {
+      pushGesture(TG_CONNECT_WIFI, (1 << PL_LEFT) | (1 << PL_RIGHT), (uint16_t)_lrLastHeldMs);
+      _lrArmed2s = false;
     }
+    _lrStartMs = 0;
   }
 
   // ---- Chord 2: Cheek + Head (2s = Reset Stopwatch / Countdown) ----
@@ -256,11 +258,13 @@ void TouchDsp::tick10ms(unsigned long now) {
     if (_chStartMs == 0) {
       _chStartMs = now;
       _ch2sSent = false;
+      _chordSuppressAll = true;
       _tapCount[PL_CHEEK] = 0;
       _tapCount[PL_HEAD] = 0;
     }
     unsigned long held = elapsedMs((uint32_t)now, (uint32_t)_chStartMs);
     _chordActive = true;
+    _chordSuppressAll = true;
     _chordPct = (uint8_t)clampI((int)((held * 100UL) / TOUCH_CHORD_2S_MS), 0, 100);
     strlcpy(_chordHint, "RESET 2s", sizeof(_chordHint));
     if (held >= TOUCH_CHORD_2S_MS && !_ch2sSent) {
@@ -270,17 +274,24 @@ void TouchDsp::tick10ms(unsigned long now) {
     }
   } else {
     _chStartMs = 0;
-    if (!_active[PL_CHEEK] && !_active[PL_HEAD]) _ch2sSent = false;
   }
 
-  // ---- Left Hold 800ms = Back ----
-  if (_active[PL_LEFT] && !lrDown && !_holdBackSent[PL_LEFT]) {
+  // ---- Left Hold 800ms = Back (suppressed until ALL pads released after any chord) ----
+  if (_active[PL_LEFT] && !lrDown && !_chordSuppressAll && !_holdBackSent[PL_LEFT]) {
     unsigned long held = elapsedMs((uint32_t)now, (uint32_t)_pressStart[PL_LEFT]);
     if (held >= TOUCH_BACK_HOLD_MS) {
       _holdBackSent[PL_LEFT] = true;
       _tapCount[PL_LEFT] = 0;
       pushGesture(TG_HOLD_BACK, PL_LEFT, (uint16_t)held);
     }
+  }
+
+  // Reset chord suppression only once EVERY pad is released
+  if (!anyActive()) {
+    _chordSuppressAll = false;
+    _lrArmed2s = false;
+    _lr5sSent = false;
+    _ch2sSent = false;
   }
 
   // ---- Flush Tap / Double-Tap deadlines ----
