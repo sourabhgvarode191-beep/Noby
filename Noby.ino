@@ -386,8 +386,8 @@ static void processCommand(const CommandMsg& cmd, unsigned long now) {
     case CMD_SLEEP_NOW: gSleepPending = true; break;
     case CMD_WAKE:      markActive(now); break;
     case CMD_CALIBRATE_TOUCH:
-      touchDsp.startCalibration();
-      oledUi.showToast("Calibrating...", 1000);
+      if (touchDsp.startCalibration()) oledUi.showToast("Calibrating...", 1000);
+      else oledUi.showToast("Release pads!", 1400);
       markActive(now);
       break;
     case CMD_APPLY_CONFIG:
@@ -543,7 +543,7 @@ void setup() {
 
   motion.begin(&gConfig);
   audioLed.begin(&gConfig);
-  touchDsp.begin(&gConfig);
+  touchDsp.begin(&gConfig, gWakeReason == WAKE_TOUCH);
   rtcClock.begin(&gConfig, gAlarms);
   netDiag.begin(&gConfig);
   oledUi.begin(&gConfig);

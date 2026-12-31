@@ -4,7 +4,14 @@
 
 TouchDsp touchDsp;
 
-void TouchDsp::begin(const RobotConfig* cfg) {
+static const uint32_t TOUCH_STUCK_MS     = 15000UL;
+static const int      TOUCH_RELEASE_HYST = 3; // Review against real raw touch logs on hardware
+static const uint32_t RTC_TOUCH_MAGIC    = 0x54434831UL;
+
+RTC_DATA_ATTR static uint32_t s_rtcTouchMagic = 0;
+RTC_DATA_ATTR static float    s_rtcSavedBase[TOUCH_COUNT] = {};
+
+void TouchDsp::begin(const RobotConfig* cfg, bool wokeByTouch) {
   _cfg = cfg;
   memset(_hist, 0, sizeof(_hist));
   memset(_active, 0, sizeof(_active));
@@ -12,30 +19,57 @@ void TouchDsp::begin(const RobotConfig* cfg) {
   memset(_candCount, 0, sizeof(_candCount));
   memset(_pressStart, 0, sizeof(_pressStart));
   memset(_holdBackSent, 0, sizeof(_holdBackSent));
+  memset(_stuckLock, 0, sizeof(_stuckLock));
+  memset(_stuckAtMs, 0, sizeof(_stuckAtMs));
   memset(_tapCount, 0, sizeof(_tapCount));
   memset(_tapDeadline, 0, sizeof(_tapDeadline));
 
-  // Take initial baseline quickly (fast boot for 5s clock splash)
+  bool hasSavedBase = (s_rtcTouchMagic == RTC_TOUCH_MAGIC);
+
+  // Take initial baseline quickly; reject readings taken while a pad looks touched/unstable
   for (uint8_t i = 0; i < TOUCH_COUNT; i++) {
     uint32_t sum = 0;
+    uint16_t mn = 65535, mx = 0;
     for (int r = 0; r < 6; r++) {
       uint16_t v = touchRead(TOUCH_PINS[i]);
       sum += v;
+      if (v < mn) mn = v;
+      if (v > mx) mx = v;
       _hist[i][r % 3] = v;
     }
     uint16_t avg = (uint16_t)(sum / 6);
     _rawFilt[i] = avg;
-    _baseline[i] = clampF((float)avg, 12.0f, 5000.0f);
+
+    bool noisy = (avg > 0 && (mx - mn) > (uint16_t)(avg * 0.15f + 8.0f));
+    bool looksTouched = hasSavedBase && (avg < (uint16_t)(s_rtcSavedBase[i] * 0.90f));
+    if (hasSavedBase && (wokeByTouch || noisy || looksTouched)) {
+      _baseline[i] = clampF(s_rtcSavedBase[i], 12.0f, 5000.0f);
+    } else if (!noisy) {
+      _baseline[i] = clampF((float)avg, 12.0f, 5000.0f);
+      s_rtcSavedBase[i] = _baseline[i];
+    } else {
+      _baseline[i] = clampF((float)mx, 12.0f, 5000.0f);
+    }
   }
+  s_rtcTouchMagic = RTC_TOUCH_MAGIC;
   _calActive = false;
 }
 
-void TouchDsp::startCalibration() {
+bool TouchDsp::startCalibration() {
+  // Reject manual calibration if any pad is currently pressed/touched
+  if (anyActive()) return false;
+  for (uint8_t i = 0; i < TOUCH_COUNT; i++) {
+    if (_rawFilt[i] < getPressThr(i)) return false;
+    _calPrevBase[i] = _baseline[i];
+    _calMin[i] = 65535;
+    _calMax[i] = 0;
+  }
   _calActive = true;
   _calStep = 0;
   memset(_calSum, 0, sizeof(_calSum));
   memset(_active, 0, sizeof(_active));
   memset(_tapCount, 0, sizeof(_tapCount));
+  return true;
 }
 
 uint16_t TouchDsp::median3(uint16_t a, uint16_t b, uint16_t c) const {
@@ -85,21 +119,49 @@ void TouchDsp::tick10ms(unsigned long now) {
   }
 
   if (_calActive) {
-    for (uint8_t i = 0; i < TOUCH_COUNT; i++) _calSum[i] += _rawFilt[i];
+    for (uint8_t i = 0; i < TOUCH_COUNT; i++) {
+      uint16_t v = _rawFilt[i];
+      _calSum[i] += v;
+      if (v < _calMin[i]) _calMin[i] = v;
+      if (v > _calMax[i]) _calMax[i] = v;
+    }
     _calStep++;
     if (_calStep >= 25) {
       for (uint8_t i = 0; i < TOUCH_COUNT; i++) {
-        _baseline[i] = clampF((float)_calSum[i] / 25.0f, 12.0f, 5000.0f);
+        float avg = (float)_calSum[i] / 25.0f;
+        bool unstable = (_calMax[i] - _calMin[i]) > (uint16_t)(avg * 0.15f + 10.0f);
+        bool touched  = (_calPrevBase[i] > 12.0f) && (avg < _calPrevBase[i] * 0.88f);
+        if (!unstable && !touched) {
+          _baseline[i] = clampF(avg, 12.0f, 5000.0f);
+          s_rtcSavedBase[i] = _baseline[i];
+        } else {
+          _baseline[i] = _calPrevBase[i];
+        }
       }
       _calActive = false;
     }
     return;
   }
 
-  // Update individual plate states with hysteresis & slow idle drift tracking
+  // Update individual plate states with hysteresis, stuck-pad recovery & adaptive baseline
   for (uint8_t i = 0; i < TOUCH_COUNT; i++) {
+    if (_stuckLock[i]) {
+      // If a finger held for >15s is lifted, snap baseline back up fast with zero events
+      if ((float)_rawFilt[i] > _baseline[i]) {
+        _baseline[i] = _baseline[i] * 0.7f + (float)_rawFilt[i] * 0.3f;
+      }
+      uint16_t newThr = getPressThr(i);
+      if (_rawFilt[i] >= newThr && elapsedMs((uint32_t)now, _stuckAtMs[i]) >= 1000UL) {
+        _stuckLock[i] = false;
+        _candState[i] = false;
+        _candCount[i] = 0;
+        s_rtcSavedBase[i] = _baseline[i];
+      }
+      continue;
+    }
+
     uint16_t thr = getPressThr(i);
-    uint16_t relThr = (uint16_t)clampI((int)thr + 3, 5, (int)_baseline[i]);
+    uint16_t relThr = (uint16_t)clampI((int)thr + TOUCH_RELEASE_HYST, 5, (int)_baseline[i]);
     bool rawDown = _active[i] ? (_rawFilt[i] < relThr) : (_rawFilt[i] < thr);
 
     if (rawDown != _candState[i]) {
@@ -127,9 +189,23 @@ void TouchDsp::tick10ms(unsigned long now) {
       }
     }
 
+    // Stuck-pad recovery: recalibrate if held longer than 15 s and ignore events until released
+    if (_active[i] && elapsedMs((uint32_t)now, (uint32_t)_pressStart[i]) >= TOUCH_STUCK_MS) {
+      _active[i] = false;
+      _candState[i] = false;
+      _candCount[i] = 0;
+      _holdBackSent[i] = true;
+      _tapCount[i] = 0;
+      _stuckLock[i] = true;
+      _stuckAtMs[i] = (uint32_t)now;
+      _baseline[i] = clampF((float)_rawFilt[i], 12.0f, 5000.0f);
+      continue;
+    }
+
     // Slow adaptive baseline when untouched (never drifts downward during hold)
     if (!_active[i] && _rawFilt[i] >= thr) {
-      _baseline[i] = _baseline[i] * 0.996f + (float)_rawFilt[i] * 0.004f;
+      float alpha = ((float)_rawFilt[i] > _baseline[i]) ? 0.02f : 0.004f;
+      _baseline[i] = _baseline[i] * (1.0f - alpha) + (float)_rawFilt[i] * alpha;
     }
   }
 
@@ -226,7 +302,9 @@ void TouchDsp::configureDeepSleepWakeup() {
   for (uint8_t i = 0; i < TOUCH_COUNT; i++) {
     uint16_t base = (uint16_t)_baseline[i];
     if (base < 10) base = 40;
+    s_rtcSavedBase[i] = (float)base;
     uint16_t wakeThr = (uint16_t)clampI((int)(base * 72 / 100), 4, (int)base - 5);
     touchSleepWakeUpEnable(TOUCH_PINS[i], wakeThr);
   }
+  s_rtcTouchMagic = RTC_TOUCH_MAGIC;
 }

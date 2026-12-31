@@ -10,8 +10,8 @@
 
 class TouchDsp {
 public:
-  void begin(const RobotConfig* cfg);
-  void startCalibration();
+  void begin(const RobotConfig* cfg, bool wokeByTouch = false);
+  bool startCalibration();
   void tick10ms(unsigned long now);
 
   bool popGesture(TouchGesture& out);
@@ -44,6 +44,8 @@ private:
   uint8_t       _candCount[TOUCH_COUNT];
   unsigned long _pressStart[TOUCH_COUNT];
   bool          _holdBackSent[TOUCH_COUNT];
+  bool          _stuckLock[TOUCH_COUNT];
+  uint32_t      _stuckAtMs[TOUCH_COUNT];
 
   uint8_t       _tapCount[TOUCH_COUNT];
   unsigned long _tapDeadline[TOUCH_COUNT];
@@ -62,6 +64,9 @@ private:
   bool     _calActive = false;
   uint8_t  _calStep   = 0;
   uint32_t _calSum[TOUCH_COUNT];
+  uint16_t _calMin[TOUCH_COUNT];
+  uint16_t _calMax[TOUCH_COUNT];
+  float    _calPrevBase[TOUCH_COUNT];
 
   static const int G_CAP = 16;
   TouchGesture _gBuf[G_CAP];
