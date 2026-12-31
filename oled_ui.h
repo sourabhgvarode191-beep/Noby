@@ -8,6 +8,11 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <Arduino.h>
+#ifdef ESP32
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
+#endif
 
 enum MenuActionId : uint8_t {
   MA_NONE = 0,
@@ -92,6 +97,22 @@ private:
   // Dirty-frame buffer cache (skip redundant I2C transfers)
   uint8_t _prevBuf[SCREEN_WIDTH * SCREEN_HEIGHT / 8];
   bool _prevBufValid = false;
+
+  // Async TX handoff: flushIfDirty() (Core 1 loop) snapshots _disp's buffer
+  // into _txBuf and signals _txSem; the low-priority render task owns the
+  // blocking ~23 ms I2C transfer, so loop() never calls _disp.display().
+  uint8_t _txBuf[SCREEN_WIDTH * SCREEN_HEIGHT / 8];
+  volatile bool _txPending = false;
+  volatile bool _stopTask = false;
+#ifdef ESP32
+  SemaphoreHandle_t _txSem = nullptr;     // binary: frame ready
+  SemaphoreHandle_t _i2cMutex = nullptr;  // serializes Wire: render task vs loop commands
+  portMUX_TYPE _txMux = portMUX_INITIALIZER_UNLOCKED;  // guards _txBuf/_txPending snapshot
+  TaskHandle_t _txTask = nullptr;
+  static void oledTaskEntry(void* arg);
+  void runTxLoop();
+  void writeFrame(const uint8_t* buf);
+#endif
 
   void flushIfDirty();
   void drawSignalBars(int x, int y, bool connected, int8_t rssi);

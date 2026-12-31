@@ -1,4 +1,5 @@
 #include "ble_ctrl.h"
+#include "cmd_codec.h"
 #include <BLEDevice.h>
 #include <BLEServer.h>
 #include <BLEUtils.h>
@@ -33,36 +34,6 @@ class NobyRxCb : public BLECharacteristicCallbacks {
     }
   }
 };
-
-static bool bKeyPos(const char* s, const char* key, const char*& val) {
-  char pat[24];
-  snprintf(pat, sizeof(pat), "\"%s\"", key);
-  const char* p = strstr(s, pat);
-  if (!p) return false;
-  p += strlen(pat);
-  while (*p == ' ' || *p == ':') p++;
-  val = p;
-  return *p != '\0';
-}
-
-static bool bGetStr(const char* s, const char* key, char* out, size_t len) {
-  const char* p = nullptr;
-  if (!bKeyPos(s, key, p) || *p != '"') return false;
-  p++;
-  size_t w = 0;
-  while (*p && *p != '"' && w + 1 < len) {
-    if (*p == '\\' && *(p + 1)) p++;
-    out[w++] = *p++;
-  }
-  out[w] = '\0';
-  return true;
-}
-
-static int bGetInt(const char* s, const char* key, int defVal) {
-  const char* p = nullptr;
-  if (!bKeyPos(s, key, p)) return defVal;
-  return atoi(p);
-}
 
 void BleCtrl::begin(const RobotConfig* cfg, QueueHandle_t cmdQueue) {
   _cfg = cfg;
@@ -207,27 +178,7 @@ void BleCtrl::execLine(const char* line) {
   }
   // JSON command: {"c":"..."}
   if (line[0] == '{') {
-    char c[20] = {0};
-    if (!bGetStr(line, "c", c, sizeof(c))) return;
-    if      (!strcmp(c, "drive"))     { m.type = CMD_DRIVE; m.i1 = bGetInt(line, "x", 0); m.i2 = bGetInt(line, "y", 0); }
-    else if (!strcmp(c, "stop"))      { m.type = CMD_STOP; }
-    else if (!strcmp(c, "happy"))     { m.type = CMD_HAPPY; }
-    else if (!strcmp(c, "face"))      { m.type = CMD_SET_FACE; m.i1 = bGetInt(line, "v", 0); m.i2 = bGetInt(line, "ms", 2400); }
-    else if (!strcmp(c, "say"))       { m.type = CMD_SAY; bGetStr(line, "t", m.text, sizeof(m.text)); }
-    else if (!strcmp(c, "page"))      { m.type = CMD_SET_PAGE; m.i1 = bGetInt(line, "v", 0); }
-    else if (!strcmp(c, "sw_tog"))    { m.type = CMD_SW_TOGGLE; }
-    else if (!strcmp(c, "sw_lap"))    { m.type = CMD_SW_LAP; }
-    else if (!strcmp(c, "sw_rst"))    { m.type = CMD_SW_RESET; }
-    else if (!strcmp(c, "cd_set"))    { m.type = CMD_CD_SET; m.i1 = bGetInt(line, "h", 0); m.i2 = bGetInt(line, "m", 0); m.f1 = (float)bGetInt(line, "s", 0); }
-    else if (!strcmp(c, "cd_tog"))    { m.type = CMD_CD_TOGGLE; }
-    else if (!strcmp(c, "cd_rst"))    { m.type = CMD_CD_RESET; }
-    else if (!strcmp(c, "alarmstop")) { m.type = CMD_ALARM_STOP; }
-    else if (!strcmp(c, "alarmtest")) { m.type = CMD_ALARM_TEST; }
-    else if (!strcmp(c, "ap"))        { m.type = CMD_FORCE_AP; }
-    else if (!strcmp(c, "connect"))   { m.type = CMD_CONNECT_WIFI; }
-    else if (!strcmp(c, "sleep"))     { m.type = CMD_SLEEP_NOW; }
-    else return;
-    sendCmd(m);
+    if (parseCommandJson(line, m)) sendCmd(m);
     return;
   }
   // Plain text shortcuts (easy in Serial Bluetooth Terminal / nRF Connect)

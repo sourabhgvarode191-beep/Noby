@@ -1,6 +1,7 @@
 #include "net_cockpit.h"
 #include "web_assets.h"
 #include "memory_fs.h"
+#include "cmd_codec.h"
 #include "rtc_clock.h"
 #include "net_diag.h"
 #include <WiFi.h>
@@ -24,21 +25,15 @@ static portMUX_TYPE  gSnapMux = portMUX_INITIALIZER_UNLOCKED;
 static uint8_t SPEED_CHUNK[4096];
 static bool    gSpeedChunkInit = false;
 
-// ---- Tiny JSON extractors ----
-static bool wsKeyPos(const char* s, const char* key, const char*& val) {
+// ---- Tiny JSON extractor (kept only for the WS 'auth' handshake) ----
+static bool wsGetStr(const char* s, const char* key, char* out, size_t len) {
   char pat[24];
   snprintf(pat, sizeof(pat), "\"%s\"", key);
   const char* p = strstr(s, pat);
   if (!p) return false;
   p += strlen(pat);
   while (*p == ' ' || *p == ':') p++;
-  val = p;
-  return *p != '\0';
-}
-
-static bool wsGetStr(const char* s, const char* key, char* out, size_t len) {
-  const char* p = nullptr;
-  if (!wsKeyPos(s, key, p) || *p != '"') return false;
+  if (*p != '"') return false;
   p++;
   size_t w = 0;
   while (*p && *p != '"' && w + 1 < len) {
@@ -47,12 +42,6 @@ static bool wsGetStr(const char* s, const char* key, char* out, size_t len) {
   }
   out[w] = '\0';
   return true;
-}
-
-static int wsGetInt(const char* s, const char* key, int defVal) {
-  const char* p = nullptr;
-  if (!wsKeyPos(s, key, p)) return defVal;
-  return atoi(p);
 }
 
 // ---- RFC 6455 helpers ----
@@ -446,29 +435,7 @@ void NetCockpit::handleWsCommand(const char* json, int clientIdx) {
     if (!_wsAuthed[clientIdx]) return;
   }
   CommandMsg m{};
-  if      (!strcmp(c, "drive"))     { m.type = CMD_DRIVE; m.i1 = wsGetInt(json, "x", 0); m.i2 = wsGetInt(json, "y", 0); }
-  else if (!strcmp(c, "stop"))      { m.type = CMD_STOP; }
-  else if (!strcmp(c, "happy"))     { m.type = CMD_HAPPY; }
-  else if (!strcmp(c, "face"))      { m.type = CMD_SET_FACE; m.i1 = wsGetInt(json, "v", 0); m.i2 = wsGetInt(json, "ms", 2400); }
-  else if (!strcmp(c, "say"))       { m.type = CMD_SAY; wsGetStr(json, "t", m.text, sizeof(m.text)); }
-  else if (!strcmp(c, "page"))      { m.type = CMD_SET_PAGE; m.i1 = wsGetInt(json, "v", 0); }
-  else if (!strcmp(c, "sw_tog"))    { m.type = CMD_SW_TOGGLE; }
-  else if (!strcmp(c, "sw_lap"))    { m.type = CMD_SW_LAP; }
-  else if (!strcmp(c, "sw_rst"))    { m.type = CMD_SW_RESET; }
-  else if (!strcmp(c, "cd_set"))    { m.type = CMD_CD_SET; m.i1 = wsGetInt(json, "h", 0); m.i2 = wsGetInt(json, "m", 0); m.f1 = (float)wsGetInt(json, "s", 0); }
-  else if (!strcmp(c, "cd_tog"))    { m.type = CMD_CD_TOGGLE; }
-  else if (!strcmp(c, "cd_rst"))    { m.type = CMD_CD_RESET; }
-  else if (!strcmp(c, "alarmstop")) { m.type = CMD_ALARM_STOP; }
-  else if (!strcmp(c, "alarmtest")) { m.type = CMD_ALARM_TEST; }
-  else if (!strcmp(c, "ap"))        { m.type = CMD_FORCE_AP; }
-  else if (!strcmp(c, "connect"))   { m.type = CMD_CONNECT_WIFI; }
-  else if (!strcmp(c, "sleep"))     { m.type = CMD_SLEEP_NOW; }
-  else if (!strcmp(c, "cal"))       { m.type = CMD_CALIBRATE_TOUCH; }
-  else if (!strcmp(c, "ntp"))       { m.type = CMD_SYNC_NTP; }
-  else if (!strcmp(c, "ping"))      { m.type = CMD_PING_NOW; }
-  else if (!strcmp(c, "speedwan"))  { m.type = CMD_SPEEDTEST_WAN; }
-  else return;
-  sendCmd(m);
+  if (parseCommandJson(json, m)) sendCmd(m);
 }
 
 void NetCockpit::pollWebSockets() {
@@ -509,40 +476,7 @@ void NetCockpit::pollWebSockets() {
 }
 
 String NetCockpit::buildStatusJson(const RobotSnapshot& snap) {
-  NetSummary ns;
-  getNetSummary(ns);
-  const ClockSnapshot& c = snap.clk;
-  String escSsid = MemoryFs::jsonEscape(ns.ssid);
-  String escSpSt = MemoryFs::jsonEscape(ns.speedStatus);
-  String escWk   = MemoryFs::jsonEscape(wakeReasonToName(snap.wakeReason));
-  char buf[768];
-  snprintf(buf, sizeof(buf),
-    "{\"h12\":%u,\"min\":%u,\"sec\":%u,\"pm\":%u,\"day\":%u,\"mon\":%u,\"yr\":%u,\"wd\":%u,"
-    "\"ntp\":%u,\"rs\":%.6f,\"err\":%ld,\"sc\":%lu,"
-    "\"swRun\":%u,\"swMs\":%lu,\"swLaps\":%lu,"
-    "\"cdRun\":%u,\"cdMs\":%lu,\"cdTot\":%lu,"
-    "\"cpu\":%u,\"heap\":%lu,\"slpR\":%u,\"wk\":\"%s\","
-    "\"ap\":%u,\"sta\":%u,\"rssi\":%d,\"ssid\":\"%s\",\"ip\":\"%s\","
-    "\"pOk\":%u,\"pMs\":%.1f,\"pAvg\":%.1f,\"pLoss\":%u,"
-    "\"dl\":%.2f,\"ul\":%.2f,\"spSt\":\"%s\","
-    "\"lCmd\":%d,\"rCmd\":%d,\"roam\":%u,\"rmToday\":%u,\"rmMax\":%u,\"ble\":%u,\"bleC\":%u,"
-    "\"ta\":[%u,%u,%u,%u],\"tr\":[%u,%u,%u,%u],\"tb\":[%u,%u,%u,%u]}",
-    c.hour12, c.minute, c.second, c.isPm ? 1 : 0, c.day, c.month, c.year, c.wday,
-    c.ntpSynced ? 1 : 0, c.rtcScale, (long)c.lastErrMs, (unsigned long)c.syncCount,
-    c.swRunning ? 1 : 0, (unsigned long)c.swElapsedMs, (unsigned long)c.swTotalLaps,
-    c.cdRunning ? 1 : 0, (unsigned long)c.cdRemainMs, (unsigned long)c.cdTotalMs,
-    snap.cpuMhz, (unsigned long)snap.freeHeap, snap.sleepIdleRemainS, escWk.c_str(),
-    ns.apMode ? 1 : 0, ns.staConnected ? 1 : 0, (int)ns.rssi, escSsid.c_str(),
-    ns.staConnected ? ns.staIp : ns.apIp,
-    ns.pingOk ? 1 : 0, ns.lastPingMs, ns.avgPingMs, ns.lossPct,
-    ns.downMbps, ns.upMbps, escSpSt.c_str(),
-    (int)snap.leftCmd, (int)snap.rightCmd, snap.autoRoamEnabled ? 1 : 0,
-    snap.roamMovesToday, snap.roamMaxMovesDay, snap.bleEnabled ? 1 : 0, snap.bleConnected ? 1 : 0,
-    snap.touchActive[0]?1:0, snap.touchActive[1]?1:0, snap.touchActive[2]?1:0, snap.touchActive[3]?1:0,
-    snap.touchRaw[0], snap.touchRaw[1], snap.touchRaw[2], snap.touchRaw[3],
-    snap.touchBase[0], snap.touchBase[1], snap.touchBase[2], snap.touchBase[3]
-  );
-  return String(buf);
+  NetSummary ns; getNetSummary(ns); return ::buildStatusJson(snap, ns);
 }
 
 void NetCockpit::broadcastTelemetry(const RobotSnapshot& snap) {
@@ -571,6 +505,23 @@ void NetCockpit::setupRoutes() {
     touchActivity();
     if (!isAuthorizedHttp()) return;
     httpServer.send(200, "application/json", "{\"ok\":true}");
+  });
+
+  httpServer.on("/api/security/rotate", HTTP_POST, [this]() {
+    touchActivity();
+    if (!isAuthorizedHttp()) return;
+    if (!_cfg) { httpServer.send(400, "application/json", "{\"ok\":false,\"error\":\"no config\"}"); return; }
+    memoryFs.lock();
+    MemoryFs::generateRandomPin(_cfg->authPin);
+    MemoryFs::generateRandomApPass(_cfg->apPass);
+    memoryFs.saveConfig(*_cfg);
+    String newPin = _cfg->authPin;
+    String newApPass = _cfg->apPass;
+    memoryFs.unlock();
+    Serial.printf("[NET] Security rotated: authPin=%s apPass=%s\n", newPin.c_str(), newApPass.c_str());
+    String j = "{\"ok\":true,\"authPin\":\"" + MemoryFs::jsonEscape(newPin.c_str())
+             + "\",\"apPass\":\"" + MemoryFs::jsonEscape(newApPass.c_str()) + "\"}";
+    httpServer.send(200, "application/json", j);
   });
 
   httpServer.onNotFound([this]() {
@@ -602,23 +553,31 @@ void NetCockpit::setupRoutes() {
 
   httpServer.on("/api/config", HTTP_GET, [this]() {
     touchActivity();
-    httpServer.send(200, "application/json", memoryFs.serializeConfigJson(*_cfg));
+    memoryFs.lock();
+    String j = memoryFs.serializeConfigJson(*_cfg);
+    memoryFs.unlock();
+    httpServer.send(200, "application/json", j);
   });
 
   httpServer.on("/api/config", HTTP_POST, [this]() {
     touchActivity();
     if (!isAuthorizedHttp()) return;
     if (!httpServer.hasArg("plain")) { httpServer.send(400, "text/plain", "Bad body"); return; }
+    memoryFs.lock();
     memoryFs.applyConfigJson(httpServer.arg("plain"), *_cfg);
     _cfg->firstBootDone = true;
     memoryFs.saveConfig(*_cfg);
+    memoryFs.unlock();
     CommandMsg m{}; m.type = CMD_APPLY_CONFIG; sendCmd(m);
     httpServer.send(200, "application/json", "{\"ok\":true}");
   });
 
   httpServer.on("/api/wifi", HTTP_GET, [this]() {
     touchActivity();
-    httpServer.send(200, "application/json", memoryFs.serializeWifiJson(_wifiList, _wifiCount ? *_wifiCount : 0, true));
+    memoryFs.lock();
+    String j = memoryFs.serializeWifiJson(_wifiList, _wifiCount ? *_wifiCount : 0, true);
+    memoryFs.unlock();
+    httpServer.send(200, "application/json", j);
   });
 
   httpServer.on("/api/wifi", HTTP_POST, [this]() {
@@ -629,24 +588,31 @@ void NetCockpit::setupRoutes() {
       return;
     }
     static WifiProfile tmp[MAX_WIFI_PROFILES];
+    memoryFs.lock();
     int newCnt = memoryFs.applyWifiJson(httpServer.arg("plain"), _wifiList, *_wifiCount, tmp, MAX_WIFI_PROFILES);
     memcpy(_wifiList, tmp, sizeof(WifiProfile) * MAX_WIFI_PROFILES);
     *_wifiCount = newCnt;
     memoryFs.saveWifiList(_wifiList, *_wifiCount);
+    memoryFs.unlock();
     httpServer.send(200, "application/json", "{\"ok\":true}");
   });
 
   httpServer.on("/api/alarms", HTTP_GET, [this]() {
     touchActivity();
-    httpServer.send(200, "application/json", memoryFs.serializeAlarmsJson(_alarms));
+    memoryFs.lock();
+    String j = memoryFs.serializeAlarmsJson(_alarms);
+    memoryFs.unlock();
+    httpServer.send(200, "application/json", j);
   });
 
   httpServer.on("/api/alarms", HTTP_POST, [this]() {
     touchActivity();
     if (!isAuthorizedHttp()) return;
     if (!httpServer.hasArg("plain")) { httpServer.send(400, "text/plain", "Bad body"); return; }
+    memoryFs.lock();
     memoryFs.applyAlarmsJson(httpServer.arg("plain"), _alarms);
     memoryFs.saveAlarms(_alarms);
+    memoryFs.unlock();
     CommandMsg m{}; m.type = CMD_ALARM_SAVE; sendCmd(m);
     httpServer.send(200, "application/json", "{\"ok\":true}");
   });
@@ -750,6 +716,7 @@ void NetCockpit::setupRoutes() {
       httpServer.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid json\"}");
       return;
     }
+    memoryFs.lock();
     memoryFs.applyConfigJson(body, *_cfg);
     memoryFs.saveConfig(*_cfg);
     if (body.indexOf("\"hour24\"") >= 0) {
@@ -767,6 +734,7 @@ void NetCockpit::setupRoutes() {
       *_wifiCount = newCnt;
       memoryFs.saveWifiList(_wifiList, *_wifiCount);
     }
+    memoryFs.unlock();
     CommandMsg m{}; m.type = CMD_APPLY_CONFIG; sendCmd(m);
     httpServer.send(200, "application/json", "{\"ok\":true,\"note\":\"Wi-Fi passwords are not stored in backups\"}");
   });

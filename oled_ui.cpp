@@ -43,14 +43,34 @@ bool OledUi::begin(const RobotConfig* cfg) {
   _nextBlink = millis() + 2500;
   _nextWander = millis() + 1800;
   _fpsWinMs = millis();
+#ifdef ESP32
+  // Dedicated low-priority render task owns _disp.display()-equivalent I2C
+  // writes from here on; loop()/flushIfDirty() only snapshots + signals.
+  _stopTask = false;
+  if (!_txSem) _txSem = xSemaphoreCreateBinary();
+  if (!_i2cMutex) _i2cMutex = xSemaphoreCreateMutex();
+  if (_txSem && _i2cMutex && !_txTask) {
+    xTaskCreatePinnedToCore(oledTaskEntry, "oledTask", 3072, this, 0, &_txTask, 1);
+  }
+#endif
   return true;
 }
 
 void OledUi::applyContrast(uint8_t val) {
   if (!_ok || val == _appliedContrast) return;
   _appliedContrast = val;
+#ifdef ESP32
+  // Serialize with the render task's Wire transfers (it holds _i2cMutex
+  // while writing a frame). Null before begin() creates it.
+  bool locked = false;
+  if (_i2cMutex) locked = (xSemaphoreTake(_i2cMutex, portMAX_DELAY) == pdTRUE);
   _disp.ssd1306_command(SSD1306_SETCONTRAST);
   _disp.ssd1306_command(val);
+  if (locked) xSemaphoreGive(_i2cMutex);
+#else
+  _disp.ssd1306_command(SSD1306_SETCONTRAST);
+  _disp.ssd1306_command(val);
+#endif
 }
 
 void OledUi::setDimmed(bool dim) {
@@ -62,20 +82,98 @@ void OledUi::setDimmed(bool dim) {
 
 void OledUi::powerOffForSleep() {
   if (!_ok) return;
-  _off = true;
+  _off = true;  // tick() early-returns from here: no new frames/flushes
+#ifdef ESP32
+  // Pause the render task cleanly before touching the display ourselves:
+  // _stopTask makes it skip/exit any not-yet-started transfer, and taking
+  // _i2cMutex blocks until an in-flight (~23 ms) transfer finishes.
+  _stopTask = true;
+  if (_txSem) xSemaphoreGive(_txSem);  // wake it so it observes _stopTask
+  if (_i2cMutex) xSemaphoreTake(_i2cMutex, portMAX_DELAY);
+#endif
   _disp.clearDisplay();
   _disp.display();
-  _prevBufValid = false;
   _disp.ssd1306_command(SSD1306_DISPLAYOFF);
+  _prevBufValid = false;
+#ifdef ESP32
+  portENTER_CRITICAL(&_txMux);
+  _txPending = false;
+  portEXIT_CRITICAL(&_txMux);
+  if (_i2cMutex) xSemaphoreGive(_i2cMutex);
+#endif
 }
 
 void OledUi::flushIfDirty() {
-  if (!_prevBufValid || memcmp(_disp.getBuffer(), _prevBuf, sizeof(_prevBuf)) != 0) {
-    memcpy(_prevBuf, _disp.getBuffer(), sizeof(_prevBuf));
-    _prevBufValid = true;
-    _disp.display();
+  if (_prevBufValid && memcmp(_disp.getBuffer(), _prevBuf, sizeof(_prevBuf)) == 0) return;
+  memcpy(_prevBuf, _disp.getBuffer(), sizeof(_prevBuf));
+  _prevBufValid = true;
+#ifdef ESP32
+  // Offload the blocking I2C transfer: snapshot under _txMux and signal.
+  // (Binary semaphore: bursts coalesce to the newest frame in _txBuf.)
+  portENTER_CRITICAL(&_txMux);
+  memcpy(_txBuf, _prevBuf, sizeof(_txBuf));
+  _txPending = true;
+  portEXIT_CRITICAL(&_txMux);
+  if (_txSem) xSemaphoreGive(_txSem);
+#else
+  _disp.display();
+#endif
+}
+
+#ifdef ESP32
+void OledUi::oledTaskEntry(void* arg) {
+  static_cast<OledUi*>(arg)->runTxLoop();
+}
+
+void OledUi::runTxLoop() {
+  while (!_stopTask) {
+    if (xSemaphoreTake(_txSem, pdMS_TO_TICKS(100)) != pdTRUE) continue;
+    if (_stopTask) break;
+    // Snapshot the newest frame locally; loop() may overwrite _txBuf next tick.
+    uint8_t local[SCREEN_WIDTH * SCREEN_HEIGHT / 8];
+    portENTER_CRITICAL(&_txMux);
+    if (!_txPending) {
+      portEXIT_CRITICAL(&_txMux);
+      continue;
+    }
+    memcpy(local, _txBuf, sizeof(local));
+    _txPending = false;
+    portEXIT_CRITICAL(&_txMux);
+    if (_stopTask) break;
+    // The task alone writes frames; _i2cMutex lets powerOffForSleep() wait
+    // out an in-flight transfer, and loop-side commands queue behind it.
+    xSemaphoreTake(_i2cMutex, portMAX_DELAY);
+    if (!_stopTask) writeFrame(local);
+    xSemaphoreGive(_i2cMutex);
+  }
+  _txTask = nullptr;
+  vTaskDelete(nullptr);
+}
+
+// SSD1306 I2C equivalent of Adafruit_SSD1306::display() over a caller-owned
+// snapshot (not _disp's buffer), so the task never races loop()-side drawing
+// into _disp. Addressing via _disp.ssd1306_command, data via Wire in
+// 32-byte chunks (0x40 = data) as the Adafruit driver does.
+void OledUi::writeFrame(const uint8_t* buf) {
+  _disp.ssd1306_command(SSD1306_PAGEADDR);
+  _disp.ssd1306_command(0);
+  _disp.ssd1306_command((SCREEN_HEIGHT / 8) - 1);
+  _disp.ssd1306_command(SSD1306_COLUMNADDR);
+  _disp.ssd1306_command(0);
+  _disp.ssd1306_command(SCREEN_WIDTH - 1);
+  const uint16_t count = SCREEN_WIDTH * SCREEN_HEIGHT / 8;
+  uint16_t off = 0;
+  while (off < count) {
+    uint16_t chunk = count - off;
+    if (chunk > 32) chunk = 32;
+    Wire.beginTransmission(OLED_I2C_ADDR);
+    Wire.write((uint8_t)0x40);
+    for (uint16_t i = 0; i < chunk; i++) Wire.write(buf[off + i]);
+    Wire.endTransmission();
+    off += chunk;
   }
 }
+#endif
 
 void OledUi::setPage(OledPage p) {
   if (p < PAGE_COUNT) {

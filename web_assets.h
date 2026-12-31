@@ -365,6 +365,10 @@ svg.g{width:100%;height:78px;display:block}
         <button class="btn" onclick="sendWs({c:'cal'})">Calibrate Touch</button>
         <button class="btn red" onclick="sendWs({c:'sleep'})">Sleep Now</button>
       </div>
+      <div class="row" style="margin-top:8px;margin-bottom:0">
+        <button class="btn red" onclick="rotateSecurity()">Rotate PIN &amp; AP Pass</button>
+        <span id="secMsg" class="mut" style="flex:1;word-break:break-word"></span>
+      </div>
       <div class="stat" style="margin-top:12px"><div class="k">System Info</div><div class="v" id="sysInfo" style="font-size:13px">--</div></div>
     </div>
 
@@ -465,6 +469,33 @@ async function promptPin(){
     if(r.ok){toast('PIN accepted');if($('pinBtn'))$('pinBtn').textContent='PIN ✓';}
     else toast(r.status===429?'Too many tries — wait 15s':'Invalid PIN');
   }catch(_){}
+}
+async function rotateSecurity(){
+  if(!confirm('Rotate 6-digit PIN and Setup AP password? You will need the new PIN on Wi-Fi/BLE.')) return;
+  try{
+    const r=await apiFetch('/api/security/rotate',{method:'POST'});
+    if(!r.ok){
+      const msg=r.status===404?'Security rotate not supported on this connection':('Security rotate failed ('+r.status+')');
+      toast(msg);
+      if($('secMsg')) $('secMsg').textContent=msg;
+      return;
+    }
+    let d={};
+    try{ d=await r.json(); }catch(_){}
+    const pin=d.authPin||'';
+    if(pin && !isLocalUsb){
+      setPin(pin);
+      if(ws && ws.readyState===1) ws.send(JSON.stringify({c:'auth',pin}));
+    }
+    const ap=d.apPass||d.apPassword||'';
+    const parts=[];
+    if(pin) parts.push('PIN: '+pin);
+    if(ap) parts.push('AP Pass: '+ap);
+    if($('secMsg')) $('secMsg').textContent=parts.length?parts.join('  ·  '):'Security rotated';
+    toast('Security rotated');
+  }catch(_){
+    toast('Security rotate failed — check connection');
+  }
 }
 async function downloadBackup(){
   try{
