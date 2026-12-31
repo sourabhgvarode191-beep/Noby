@@ -47,6 +47,7 @@ static bool          gNetTaskStarted = false;
 static bool          gAlarmTouchActive = false;
 static bool          gAlarmTouchHandled = false;
 static uint32_t      gAlarmTouchStartMs = 0;
+static bool          gSwPressConsumed[TOUCH_COUNT] = {};
 
 // Autonomous idle tank roam (bounded strictly inside ~15-30 cm) + silent cute phrases
 static unsigned long gNextRoamMs = 0;
@@ -173,6 +174,18 @@ static void handleGesture(const TouchGesture& g, unsigned long now) {
       gAlarmTouchActive = true;
       gAlarmTouchHandled = false;
       gAlarmTouchStartMs = (uint32_t)now;
+      return;
+    }
+    if (!gAlarmTouchActive && !oledUi.isMenuActive() && oledUi.getPage() == PAGE_STOPWATCH) {
+      if (g.plate == PL_CHEEK) {
+        rtcClock.swToggle((uint32_t)now);
+        audioLed.pulsePink(160);
+        gSwPressConsumed[PL_CHEEK] = true;
+      } else if (g.plate == PL_HEAD) {
+        rtcClock.swLap((uint32_t)now);
+        if (rtcClock.swIsRunning()) audioLed.pulsePink(140);
+        gSwPressConsumed[PL_HEAD] = true;
+      }
     }
     return;
   }
@@ -264,11 +277,11 @@ static void handleGesture(const TouchGesture& g, unsigned long now) {
     }
   } else if (page == PAGE_STOPWATCH) {
     if (g.type == TG_TAP && g.plate == PL_CHEEK) {
-      rtcClock.swToggle();
-      audioLed.pulsePink(160);
+      if (gSwPressConsumed[PL_CHEEK]) gSwPressConsumed[PL_CHEEK] = false;
+      else { rtcClock.swToggle((uint32_t)now); audioLed.pulsePink(160); }
     } else if (g.type == TG_TAP && g.plate == PL_HEAD) {
-      rtcClock.swLap(); // Single crisp 4ms buzz!
-      audioLed.pulsePink(140);
+      if (gSwPressConsumed[PL_HEAD]) gSwPressConsumed[PL_HEAD] = false;
+      else { rtcClock.swLap((uint32_t)now); if (rtcClock.swIsRunning()) audioLed.pulsePink(140); }
     } else if (g.type == TG_TAP && g.plate == PL_LEFT) {
       oledUi.setPage(PAGE_CLOCK);
     } else if (g.type == TG_TAP && g.plate == PL_RIGHT) {
@@ -348,8 +361,8 @@ static void processCommand(const CommandMsg& cmd, unsigned long now) {
       oledUi.showToast(cmd.text, 2200);
       markActive(now);
       break;
-    case CMD_SW_TOGGLE: rtcClock.swToggle(); markActive(now); break;
-    case CMD_SW_LAP:    rtcClock.swLap(); markActive(now); break;
+    case CMD_SW_TOGGLE: rtcClock.swToggle((uint32_t)now); markActive(now); break;
+    case CMD_SW_LAP:    rtcClock.swLap((uint32_t)now); markActive(now); break;
     case CMD_SW_RESET:  rtcClock.swReset(); markActive(now); break;
     case CMD_CD_SET:    rtcClock.cdSet((uint8_t)cmd.i1, (uint8_t)cmd.i2, (uint8_t)cmd.f1); markActive(now); break;
     case CMD_CD_TOGGLE: rtcClock.cdToggle(); markActive(now); break;

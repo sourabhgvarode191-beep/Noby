@@ -460,16 +460,29 @@ void RtcClock::triggerTestAlarm() {
 }
 
 // ---- Stopwatch ----
-void RtcClock::swToggle() {
+void RtcClock::swToggle(uint32_t nowMs) {
+  uint32_t t = (nowMs != 0) ? nowMs : (uint32_t)millis();
   if (_swRunning) {
+    uint32_t dt = elapsedMs(t, (uint32_t)_swLastTickMs);
+    if (dt > 0) {
+      _swElapsedMs += dt;
+      _swLastTickMs = t;
+    }
     _swRunning = false;
   } else {
     _swRunning = true;
-    _swLastTickMs = millis();
+    _swLastTickMs = t;
   }
 }
 
-void RtcClock::swLap() {
+void RtcClock::swLap(uint32_t nowMs) {
+  if (!_swRunning) return;
+  uint32_t t = (nowMs != 0) ? nowMs : (uint32_t)millis();
+  uint32_t dt = elapsedMs(t, (uint32_t)_swLastTickMs);
+  if (dt > 0) {
+    _swElapsedMs += dt;
+    _swLastTickMs = t;
+  }
   uint32_t lapMs = _swElapsedMs - _swLastSplitMs;
   _swLastSplitMs = _swElapsedMs;
   _swTotalLaps++;

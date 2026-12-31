@@ -33,8 +33,8 @@ public:
   uint64_t getNextAlarmWakeUs() const; // 0 if no alarm enabled
 
   // Stopwatch (unlimited lap counter)
-  void     swToggle();
-  void     swLap();          // adds lap + triggers 4ms buzz flag
+  void     swToggle(uint32_t nowMs = 0);
+  void     swLap(uint32_t nowMs = 0);  // adds lap + triggers 4ms buzz flag (ignored if stopped)
   void     swReset();
   bool     swIsRunning() const { return _swRunning; }
   uint32_t swElapsedMs() const { return _swElapsedMs; }
