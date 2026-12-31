@@ -1,61 +1,36 @@
 #pragma once
 
 // ============================================================================
-//  NobyOS 2.0 — Core Data Types, Enums, Commands & Telemetry Snapshot
+//  NobyOS 3.2 — Core Data Types, Enums, Config, Commands & Snapshot
 // ============================================================================
 
 #include "config.h"
 #include <Arduino.h>
 
-enum RobotMode : uint8_t {
-  MODE_COMPANION = 0,
-  MODE_EXPLORER  = 1,
-  MODE_SENTRY    = 2,
-  MODE_GAME      = 3,
-  MODE_MACRO     = 4,
-  MODE_COUNT
-};
-
-enum MoodId : uint8_t {
-  MOOD_EUPHORIC = 0,
-  MOOD_HAPPY,
-  MOOD_PLAYFUL,
-  MOOD_CURIOUS,
-  MOOD_CONTENT,
-  MOOD_CALM,
-  MOOD_BORED,
-  MOOD_LONELY,
-  MOOD_ANXIOUS,
-  MOOD_JEALOUS,
-  MOOD_ANGRY,
-  MOOD_SCARED,
-  MOOD_SAD,
-  MOOD_SLEEPY,
-  MOOD_DREAMING,
-  MOOD_SURPRISED,
-  MOOD_COUNT
-};
-
 enum FaceExpr : uint8_t {
   FACE_NEUTRAL = 0,
   FACE_HAPPY,
-  FACE_ANGRY,
-  FACE_SAD,
-  FACE_SURPRISED,
-  FACE_BLINK,
+  FACE_GIGGLE,
   FACE_LOVE,
   FACE_WINK,
+  FACE_BLINK,
   FACE_SLEEPY,
-  FACE_COOL,
-  FACE_CUTE,
-  FACE_SCARED,
-  FACE_DREAMING,
-  FACE_SUSPICIOUS,
-  FACE_EXCITED,
-  FACE_POUT,
-  FACE_AWAKE,
-  FACE_ALERT,
+  FACE_CURIOUS,
+  FACE_SURPRISED,
   FACE_COUNT
+};
+
+enum OledPage : uint8_t {
+  PAGE_CLOCK = 0,
+  PAGE_FACE,
+  PAGE_STOPWATCH,
+  PAGE_COUNTDOWN,
+  PAGE_NET,
+  PAGE_ALARMS,
+  PAGE_SETUP_AP,
+  PAGE_ALARM_RING,
+  PAGE_MENU,
+  PAGE_COUNT
 };
 
 enum TouchGestureType : uint8_t {
@@ -64,156 +39,116 @@ enum TouchGestureType : uint8_t {
   TG_RELEASE,
   TG_TAP,
   TG_DOUBLE_TAP,
-  TG_TRIPLE_TAP,
-  TG_LONG_HOLD,
-  TG_DEEP_HOLD,
-  TG_RAPID_POKE,
-  TG_SWIPE_FWD,
-  TG_SWIPE_REV,
-  TG_CHORD_PINCH,
-  TG_CHORD_HUG
+  TG_HOLD_BACK,
+  TG_RESET_TIMER,
+  TG_CONNECT_WIFI,
+  TG_FORCE_AP
 };
 
 enum SoundId : uint8_t {
   SND_NONE = 0,
-  SND_WAKE,
   SND_HAPPY,
-  SND_LOVE,
-  SND_CURIOUS,
-  SND_PLAYFUL,
-  SND_SURPRISED,
-  SND_ANGRY,
-  SND_SCARED,
-  SND_SAD,
-  SND_SLEEPY,
-  SND_CLICK,
   SND_CONFIRM,
-  SND_ALARM,
-  SND_GAME_STEP0,
-  SND_GAME_STEP1,
-  SND_GAME_STEP2,
-  SND_GAME_STEP3,
-  SND_GAME_WIN,
-  SND_GAME_FAIL,
-  SND_REWARD_UP,
-  SND_REWARD_DN,
+  SND_CLICK,
+  SND_LAP_4MS,
+  SND_ALARM_START,
+  SND_ALARM_STOP,
   SND_COUNT
 };
 
 enum LedPattern : uint8_t {
   LED_PAT_OFF = 0,
   LED_PAT_BREATH,
-  LED_PAT_HEARTBEAT,
-  LED_PAT_SPARKLE,
   LED_PAT_TOUCH,
-  LED_PAT_ALERT,
-  LED_PAT_GAME,
+  LED_PAT_WIFI,
+  LED_PAT_ALARM,
   LED_PAT_CALM
 };
 
-enum AutoActionId : uint8_t {
-  ACT_EXPLORE = 0,
-  ACT_NUDGE,
-  ACT_SPIN,
-  ACT_DANCE,
-  ACT_PEEK,
-  ACT_PURR,
-  ACT_CHIRP,
-  ACT_RETREAT,
-  ACT_COUNT
-};
-
-enum OledPage : uint8_t {
-  PAGE_FACE = 0,
-  PAGE_NET,
-  PAGE_BRAIN,
-  PAGE_IO,
-  PAGE_MENU,
-  PAGE_COUNT
+enum WakeReasonId : uint8_t {
+  WAKE_POWERON = 0,
+  WAKE_TOUCH,
+  WAKE_ALARM_TIMER,
+  WAKE_OTHER
 };
 
 struct TouchGesture {
   TouchGestureType type;
-  uint8_t plate;      // 0..3 or bitmask for chords
+  uint8_t  plate;
   uint16_t holdMs;
 };
 
-struct MacroStep {
-  int8_t   left;      // -100..100
-  int8_t   right;     // -100..100
-  uint16_t durMs;
-  uint8_t  face;      // FaceExpr
-  uint8_t  sound;     // SoundId
-  uint8_t  led;       // LedPattern
-  char     text[22];  // Optional short OLED caption
+struct WifiProfile {
+  char ssid[33];
+  char pass[65];
 };
 
-struct MacroDef {
-  char      name[24];
-  uint8_t   stepCount;
-  bool      loop;
-  MacroStep steps[MAX_MACRO_STEPS];
+struct AlarmItem {
+  bool    enabled;
+  uint8_t hour24;
+  uint8_t minute;
+  uint8_t daysMask;
+  char    label[16];
 };
 
 struct RobotConfig {
-  char     robotName[20];
-  char     apSsid[24];
-  char     apPass[32];
-  char     staSsid[33];
-  char     staPass[65];
-  bool     invertMotors;
-  uint8_t  motorMinPwmA;     // deadband compensation 0..140
-  uint8_t  motorMinPwmB;
-  int8_t   motorTrimA;       // -30..+30 %
-  int8_t   motorTrimB;       // -30..+30 %
-  uint8_t  maxSpeedPct;      // 30..100 %
-  bool     buzzerEnabled;
-  uint8_t  buzzerVolume;     // 10..100 %
-  bool     hudEnabled;
-  uint8_t  screensaverMin;   // 1..30 min
-  uint8_t  touchSensPct;     // 48..92 %
-  bool     autoExplore;
-  bool     groqEnabled;
-  bool     groqAutoThought;
-  char     groqModel[40];
-  char     groqApiKey[72];
+  char        robotName[20];
+  char        apSsid[24];
+  char        apPass[32];
+  char        pingTarget[48];
+  uint8_t     pingIntervalSec;
+  char        speedUrl[96];
+  int32_t     tzOffsetSec;
+  char        ntpServer[48];
+  uint16_t    sleepTimeoutSec;  // 0 = NEVER (default)
+  uint8_t     oledContrast;
+  bool        buzzerEnabled;      // OFF by default (lap=4ms & alarms always work)
+  uint8_t     buzzerVolume;
+  uint8_t     touchSensPct;
+  bool        pinkLedOnTouch;     // Pink LED pulses on EVERY plate press
+  bool        bleEnabled;         // Always-on BLE Nordic UART command service
+  bool        invertMotors;
+  bool        autoRoamEnabled;    // Autonomous idle personality
+  bool        roamMoveEnabled;    // Allow tiny 15-30cm tank wiggles during roam
+  bool        roamBuzzerEnabled;  // OFF by default (silent idle wake)
+  bool        happyWiggleEnabled; // Gentle wiggle when happy (touch OR web!)
+  bool        bootToEyes;         // false = 5s Clock splash -> Eyes
+  uint16_t    roamIntervalMin;    // 1..180 min between autonomous check-ins
+  uint16_t    roamMaxMovesDay;    // 0..200 cap per day
+  uint8_t     motorMinPwmA;
+  uint8_t     motorMinPwmB;
+  int8_t      motorTrimA;
+  int8_t      motorTrimB;
+  uint8_t     maxSpeedPct;
+  bool        firstBootDone;
 };
 
-struct RobotStats {
-  uint32_t lifetimeInteractions;
-  uint32_t totalTrainSteps;
-  uint32_t sentryTriggers;
-  uint16_t gameHighScore;
-  float    avgHappiness;
-  float    avgAffection;
-};
-
-// Command queue messages from Core 0 (Web/WS/Serial) -> Core 1
 enum CmdType : uint8_t {
   CMD_NONE = 0,
-  CMD_DRIVE,          // i1=x(-100..100), i2=y(-100..100)
-  CMD_RAW_TANK,       // i1=left(-100..100), i2=right(-100..100), f1=durMs
+  CMD_DRIVE,
   CMD_STOP,
-  CMD_SET_MODE,       // i1=RobotMode
-  CMD_SET_FACE,       // i1=FaceExpr, i2=durMs
-  CMD_SAY,            // text=msg, i1=durMs, i2=FaceExpr (or 255 keep)
-  CMD_PLAY_SOUND,     // i1=SoundId
-  CMD_PLAY_TONE,      // i1=freq, i2=durMs
-  CMD_PLAY_RTTTL,     // text=rtttl or preset name
-  CMD_REWARD,         // f1=reward (-1.0..+1.0)
-  CMD_PET,
-  CMD_TICKLE,
-  CMD_BLINK,
-  CMD_CALIBRATE_TOUCH,
-  CMD_SET_PAGE,       // i1=OledPage
-  CMD_LED_TOGGLE,     // i1=0(D2)|1(D12)
-  CMD_BUZZER_TOGGLE,
-  CMD_RUN_MACRO,      // text=macro name, i1=loop(0/1)
-  CMD_BUILTIN_SEQ,    // i1=BuiltinSeq
-  CMD_WAKE,
+  CMD_SET_PAGE,
+  CMD_SET_FACE,
+  CMD_HAPPY,
+  CMD_SAY,
+  CMD_SW_TOGGLE,
+  CMD_SW_LAP,
+  CMD_SW_RESET,
+  CMD_CD_SET,
+  CMD_CD_TOGGLE,
+  CMD_CD_RESET,
+  CMD_ALARM_STOP,
+  CMD_ALARM_TEST,
+  CMD_ALARM_SAVE,
+  CMD_FORCE_AP,
+  CMD_CONNECT_WIFI,
   CMD_SLEEP_NOW,
+  CMD_WAKE,
+  CMD_CALIBRATE_TOUCH,
   CMD_APPLY_CONFIG,
-  CMD_RESET_BRAIN
+  CMD_SYNC_NTP,
+  CMD_PING_NOW,
+  CMD_SPEEDTEST_WAN
 };
 
 struct CommandMsg {
@@ -221,86 +156,134 @@ struct CommandMsg {
   int32_t i1;
   int32_t i2;
   float   f1;
-  char    text[64];
+  char    text[48];
+};
+
+// RAM-only network diagnostics (speed is NEVER saved to flash)
+struct NetDiagState {
+  bool     pingOk;
+  float    lastPingMs;
+  float    avgPingMs;
+  float    minPingMs;
+  float    maxPingMs;
+  uint8_t  lossPct;
+  uint32_t pingSent;
+  uint32_t pingRecv;
+  char     pingIp[48];
+  float    downMbps;
+  float    upMbps;
+  bool     speedRunning;
+  uint32_t lastSpeedMs;
+  char     speedStatus[24];
+  // RAM-only history ring for live graph
+  float    pingHist[DIAG_HIST_CAP];
+  float    dlHist[DIAG_HIST_CAP];
+  float    ulHist[DIAG_HIST_CAP];
+  uint8_t  pingHistCount;
+  uint8_t  pingHistPos;
+  uint8_t  spdHistCount;
+  uint8_t  spdHistPos;
 };
 
 struct NetSummary {
-  bool    staConnected;
-  char    apIp[16];
-  char    staIp[16];
-  uint8_t wsClients;
-  bool    groqReady;
-  bool    groqBusy;
-  char    groqStatus[24];
+  bool     apMode;
+  bool     staConnected;
+  bool     staConnecting;
+  int8_t   rssi;
+  char     ssid[33];
+  char     apIp[16];
+  char     staIp[16];
+  uint8_t  wsClients;
+  bool     pingOk;
+  float    lastPingMs;
+  float    avgPingMs;
+  uint8_t  lossPct;
+  float    downMbps;
+  float    upMbps;
+  bool     speedRunning;
+  char     pingTarget[48];
+  char     speedStatus[24];
+  uint32_t lastHttpActivityMs;
 };
 
-// Thread-safe snapshot read by Core 0 (WebSocket, REST, Serial)
+struct ClockSnapshot {
+  int64_t  epoch;
+  uint8_t  hour12;
+  uint8_t  minute;
+  uint8_t  second;
+  bool     isPm;
+  uint8_t  day;
+  uint8_t  month;
+  uint16_t year;
+  uint8_t  wday;
+  bool     ntpSynced;
+  float    rtcScale;
+  int32_t  lastErrMs;
+  uint32_t syncCount;
+  bool     alarmRinging;
+  char     alarmLabel[16];
+  bool     hasNextAlarm;
+  uint8_t  nextAlarmH12;
+  uint8_t  nextAlarmMin;
+  bool     nextAlarmPm;
+  bool     swRunning;
+  uint32_t swElapsedMs;
+  uint32_t swTotalLaps;
+  uint32_t swLastLapMs;
+  bool     cdRunning;
+  bool     cdFinished;
+  uint32_t cdRemainMs;
+  uint32_t cdTotalMs;
+  uint8_t  cdSetH;
+  uint8_t  cdSetM;
+  uint8_t  cdSetS;
+};
+
 struct RobotSnapshot {
-  uint32_t uptimeMs;
-  uint32_t freeHeap;
-  uint16_t ctrlHz;
-  uint16_t oledFps;
+  uint32_t     uptimeMs;
+  uint32_t     freeHeap;
+  uint16_t     cpuMhz;
+  uint16_t     oledFps;
+  uint16_t     sleepIdleRemainS;
+  WakeReasonId wakeReason;
 
-  RobotMode mode;
-  MoodId    mood;
-  FaceExpr  face;
-  OledPage  oledPage;
-  bool      menuActive;
-  bool      sleeping;
-  bool      dreaming;
-  bool      screensaver;
-  bool      imuPresent;
-  bool      calibratingTouch;
+  OledPage     page;
+  FaceExpr     face;
+  bool         menuActive;
+  bool         dimmed;
+  bool         displayOff;
+  bool         apMode;
+  bool         chordActive;
+  uint8_t      chordPct;
+  char         chordHint[16];
+  char         sayText[22];
 
-  // Emotional axes 0..1
-  float happiness;
-  float anger;
-  float fear;
-  float curiosity;
-  float energy;
-  float loneliness;
-  float boredom;
-  float affection;
+  int8_t       leftCmd;
+  int8_t       rightCmd;
+  uint8_t      leftPwm;
+  uint8_t      rightPwm;
+  bool         manualDriving;
 
-  // Motors
-  int8_t  leftCmd;      // -100..100
-  int8_t  rightCmd;     // -100..100
-  uint8_t leftPwm;
-  uint8_t rightPwm;
-  bool    manualDriving;
+  bool         touchActive[TOUCH_COUNT];
+  uint16_t     touchRaw[TOUCH_COUNT];
+  uint16_t     touchBase[TOUCH_COUNT];
 
-  // Touch
-  bool     touchActive[TOUCH_COUNT];
-  uint16_t touchRaw[TOUCH_COUNT];
-  uint16_t touchBase[TOUCH_COUNT];
-  uint8_t  touchIntensity[TOUCH_COUNT]; // 0..100
+  bool         buzzerEnabled;
+  bool         bleEnabled;
+  bool         bleConnected;
+  bool         autoRoamEnabled;
+  uint16_t     roamMovesToday;
+  uint16_t     roamMaxMovesDay;
+  uint8_t      ledD2Duty;
+  uint8_t      ledD12Duty;
 
-  // Audio & LEDs
-  bool     buzzerOn;
-  uint8_t  ledD2Duty;
-  uint8_t  ledD12Duty;
-
-  // AI & Game
-  int8_t   lastAction;
-  float    lastActionScore;
-  float    actionProbs[ACT_COUNT];
-  char     lastActionWhy[36];
-  char     activeText[48];
-  char     activeMacro[24];
-  uint16_t gameScore;
-  uint16_t gameHighScore;
-  uint32_t lifetimeInteractions;
-  uint32_t trainSteps;
-  uint32_t sentryTriggers;
+  ClockSnapshot clk;
 };
 
-// Shared string converters
-const char* modeToName(RobotMode m);
-const char* modeToShort(RobotMode m);
-const char* moodToName(MoodId m);
 const char* faceToName(FaceExpr f);
-const char* actionToName(AutoActionId a);
-const char* gestureToName(TouchGestureType g);
+const char* pageToName(OledPage p);
+const char* wakeReasonToName(WakeReasonId w);
+const char* plateToName(uint8_t p);
 
 inline float clampF(float v, float lo, float hi) {
   return v < lo ? lo : (v > hi ? hi : v);

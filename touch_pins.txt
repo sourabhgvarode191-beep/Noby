@@ -1,0 +1,4 @@
+GPIO 33 (T8, physical cheek) -> Right action
+GPIO 4  (T0, physical head)  -> Head action
+GPIO 32 (T9, physical right) -> Left action
+GPIO 15 (T3, physical left)  -> Cheek action

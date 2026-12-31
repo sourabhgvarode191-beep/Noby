@@ -1,14 +1,25 @@
 #pragma once
 
 // ============================================================================
-//  NobyOS 2.0 — Global Hardware Pinout & System Configuration
-//  Target: ESP32 Dev Module (immutable hardware)
+//  NobyOS 3.2 — Global Hardware Pinout & System Configuration
+//  Target: ESP32-D0WD-V3 (ESP32 Dev Module, min_spiffs partition)
 // ============================================================================
 
 #include <Arduino.h>
 
+#if __has_include("local_secrets.h")
+  #include "local_secrets.h"
+#endif
+
+#ifndef DEFAULT_WIFI_SSID
+  #define DEFAULT_WIFI_SSID ""
+#endif
+#ifndef DEFAULT_WIFI_PASS
+  #define DEFAULT_WIFI_PASS ""
+#endif
+
 #define NOBY_FW_NAME         "NobyOS"
-#define NOBY_FW_VERSION      "2.0.0"
+#define NOBY_FW_VERSION      "3.4.0"
 
 // ---- Display (SSD1306 128x64 I2C) ----
 #define SCREEN_WIDTH         128
@@ -17,6 +28,7 @@
 #define I2C_SDA_PIN          21
 #define I2C_SCL_PIN          22
 #define I2C_FAST_CLOCK_HZ    400000UL
+#define DEFAULT_OLED_CONTRAST 184
 
 // ---- LEDs & Audio ----
 // Note: GPIO 12 is MTDI boot strapping pin; initialized strictly post-boot.
@@ -24,14 +36,21 @@
 #define PINK_LED_PIN         12
 #define BUZZER_PIN           13
 
-// ---- Capacitive Touch Plates ----
+// ---- Verified Touch Plates (touch_pins.txt; L<->R actions flipped in robot_types.cpp) ----
 #define TOUCH_COUNT          4
-#define TOUCH_PIN_0          15   // Top / Front-Happy / Menu Select
-#define TOUCH_PIN_1          33   // Left Flank / Menu Up
-#define TOUCH_PIN_2          32   // Right Flank / Menu Down
-#define TOUCH_PIN_3          4    // Back / Wiggle / Menu Back
+#define TOUCH_PIN_CHEEK      33   // T8 (physical Cheek -> Cheek action)
+#define TOUCH_PIN_HEAD       4    // T0 (physical Head  -> Head action)
+#define TOUCH_PIN_RIGHT      32   // T9 (physical Right -> Left action)
+#define TOUCH_PIN_LEFT       15   // T3 (physical Left  -> Right action)
 
-// ---- Motor Driver (TB6612 / Dual H-Bridge) ----
+enum PlateIdx : uint8_t {
+  PL_CHEEK = 0,
+  PL_HEAD  = 1,
+  PL_RIGHT = 2,
+  PL_LEFT  = 3
+};
+
+// ---- Motor Driver (TB6612 / Dual H-Bridge — Tank-Drive N20 Gear Motors) ----
 #define PWMA_PIN             25
 #define AIN1_PIN             26
 #define AIN2_PIN             27
@@ -39,50 +58,58 @@
 #define BIN1_PIN             18
 #define BIN2_PIN             19
 
-// ---- Default Network ----
+// ---- Default Network & Diagnostics ----
 #define DEFAULT_ROBOT_NAME   "Noby"
-#define DEFAULT_AP_SSID      "Noby"
+#define DEFAULT_AP_SSID      "Noby-Setup"
 #define DEFAULT_AP_PASS      "12345678"
 #define MDNS_HOSTNAME        "noby"
 #define WS_PORT              81
 #define MAX_WS_CLIENTS       4
+#define MAX_WIFI_PROFILES    16
+#define DIAG_HIST_CAP        24
+#define DEFAULT_PING_TARGET  "192.168.31.1"
+#define DEFAULT_PING_INT_SEC 5
+#define DEFAULT_SPEED_URL    "http://speed.cloudflare.com/__down?bytes=262144"
 
-// ---- RTOS Task Timing & Cadence ----
-#define CTRL_TICK_MS         10UL    // 100 Hz Touch DSP, Motor Slew, Audio Synth, LEDs
-#define BRAIN_TICK_MS        50UL    // 20 Hz Homeostasis, Modes, Contextual RL
-#define OLED_TICK_MS         35UL    // ~28 FPS OLED rendering
-#define TELEMETRY_TICK_MS    75UL    // ~13 Hz WebSocket live telemetry
+// ---- Clock & Alarms ----
+#define DEFAULT_NTP_SERVER   "pool.ntp.org"
+#define DEFAULT_NTP_FALLBACK "time.google.com"
+#define DEFAULT_TZ_OFFSET_S  19800L  // IST +05:30
+#define MAX_ALARMS           4
+#define WAKE_CLOCK_SPLASH_MS 5000UL
+
+// ---- Power & CPU Frequency ----
+#define DEFAULT_SLEEP_SEC    0       // NEVER sleep by default (only manual sleep / alarm wake)
+#define DEFAULT_ROAM_MIN     1       // Autonomous check-in interval (minutes)
+#define DEFAULT_ROAM_MAX_DAY 24      // Max autonomous tank wiggles per day
+#define CPU_ACTIVE_MHZ       240     // Steady 240 MHz while Wi-Fi/UI runs (zero PLL drops)
+#define CPU_SLEEP_MHZ        80      // Drops to 80 MHz when shutting down Wi-Fi for deep sleep
+#define OLED_DIM_LEAD_MS     8000UL
+
+// ---- RTOS Task Timing ----
+#define CTRL_TICK_MS         10UL
+#define OLED_TICK_MS         40UL
+#define TELEMETRY_TICK_MS    120UL
 
 // ---- Safety & Motor Physics ----
-#define JOYSTICK_DEADMAN_MS  380UL   // Auto-stop if drive stream drops
-#define MOTOR_SLEW_STEP      9       // Max PWM/pct step per 10ms tick
-#define MOTOR_REV_DEAD_MS    40UL    // Zero-crossing coast before polarity flip
-#define MOTOR_KICK_MS        25UL    // Anti-stiction kick pulse from rest
+#define JOYSTICK_DEADMAN_MS  700UL   // Smooth jitter tolerance, safe auto-stop <1s
+#define MOTOR_SLEW_STEP      10
+#define MOTOR_REV_DEAD_MS    40UL
+#define MOTOR_KICK_MS        22UL
 
 // ---- Touch DSP Timing ----
 #define TOUCH_TAP_MAX_MS     380UL
 #define TOUCH_MULTITAP_MS    340UL
-#define TOUCH_LONG_HOLD_MS   1100UL
-#define TOUCH_DEEP_HOLD_MS   2800UL
-#define TOUCH_SWIPE_WIN_MS   460UL
+#define TOUCH_BACK_HOLD_MS   800UL
+#define TOUCH_CHORD_2S_MS    2000UL
+#define TOUCH_CHORD_5S_MS    5000UL
+#define TOUCH_DEFAULT_SENS   84
 
 // ---- Storage (LittleFS) ----
 #define PATH_CONFIG_JSON     "/config.json"
-#define PATH_BRAIN_BIN       "/brain.bin"
-#define PATH_JOURNAL_LOG     "/journal.jsonl"
-#define DIR_MACROS           "/macros"
-#define MAX_JOURNAL_BYTES    24576UL
-#define MAX_MACRO_STEPS      16
-#define MAX_MACRO_LIST       16
-#define BRAIN_AUTOSAVE_MS    45000UL
-
-// ---- Optional Safe I2C Probe ----
-#define MPU6050_I2C_ADDR     0x68
-
-// ---- Groq Cloud AI (active when Wi-Fi STA is connected) ----
-#define GROQ_API_URL         "https://api.groq.com/openai/v1/chat/completions"
-#define DEFAULT_GROQ_MODEL   "qwen/qwen3.8-27b"
-#define DEFAULT_GROQ_KEY     ""  // Enter key in Web Cockpit Setup tab (persisted in LittleFS /config.json)
-#define GROQ_THOUGHT_MS      75000UL
+#define PATH_WIFI_JSON       "/wifi.json"
+#define PATH_ALARMS_JSON     "/alarms.json"
+#define PATH_CLOCK_JSON      "/clock.json"
+#define MAX_LAP_HISTORY      64
 
 extern const uint8_t TOUCH_PINS[TOUCH_COUNT];

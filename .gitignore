@@ -1,0 +1,8 @@
+local_secrets.h
+__pycache__/
+*.pyc
+build/
+*.bin
+*.elf
+*.tmp
+host_tests/out/

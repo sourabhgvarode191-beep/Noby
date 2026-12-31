@@ -1,16 +1,10 @@
 /*
  * ============================================================================
- *  NobyOS 2.0 — Ground-Up Firmware Redesign for Noby ESP32 Robot
+ *  NobyOS 3.2 — Apple-Style Cockpit, Multi-Wi-Fi, Live Graphs & Cute Tank Bot
  *
- *  Board      : ESP32 Dev Module (esp32:esp32:esp32)
- *  Partition  : Minimal SPIFFS (1.9MB APP with OTA / 128KB LittleFS)
- *  Libraries  : Adafruit GFX Library, Adafruit SSD1306 (+ ESP32 Core)
- *
- *  Core 1 (Arduino loop) : 100 Hz Touch DSP + Motor Physics + Audio/LED Synth
- *                          20 Hz Cognitive Engine (RL + 5 Modes)
- *                          ~28 FPS 400kHz I2C OLED Vector Eyes + Small-Text HUD
- *  Core 0 (FreeRTOS task): Wi-Fi AP+STA, Captive DNS, mDNS, HTTP + WebSocket,
- *                          LittleFS Persistence & USB Serial CLI
+ *  Verified Touch Plates (touch_pins.txt; L<->R actions flipped):
+ *    Cheek : GPIO 33 (T8) -> Cheek  |  Head  : GPIO 4  (T0) -> Head
+ *    Right : GPIO 32 (T9) -> Left   |  Left  : GPIO 15 (T3) -> Right
  * ============================================================================
  */
 
@@ -20,238 +14,599 @@
 #include "touch_dsp.h"
 #include "motion_engine.h"
 #include "audio_led.h"
+#include "rtc_clock.h"
 #include "oled_ui.h"
-#include "brain_ai.h"
+#include "net_diag.h"
 #include "net_cockpit.h"
-#include "groq_ai.h"
+#include "ble_ctrl.h"
 #include "serial_cli.h"
 
+#include <esp_sleep.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/queue.h>
 
 static RobotConfig   gConfig;
+static AlarmItem     gAlarms[MAX_ALARMS];
+static WifiProfile   gWifiList[MAX_WIFI_PROFILES];
+static int           gWifiCount = 0;
 static QueueHandle_t gCmdQueue = nullptr;
+static QueueHandle_t gNetCmdQueue = nullptr;
 
 static RobotSnapshot gSharedSnap;
 static NetSummary    gSharedNet;
 static portMUX_TYPE  gCrossMux = portMUX_INITIALIZER_UNLOCKED;
 
-// Race-free macro handoff from Core 0 (LittleFS) -> Core 1 (MotionEngine)
-static MacroDef      gPendingMacro;
-static bool          gPendingMacroLoop = false;
-static volatile bool gPendingMacroReady = false;
+static WakeReasonId  gWakeReason = WAKE_POWERON;
+static unsigned long gLastActivityMs = 0;
+static unsigned long gLastCtrlMs = 0;
+static unsigned long gLastOledMs = 0;
+static bool          gSleepPending = false;
+static bool          gNetStartInAp = false;
 
-static unsigned long gLastCtrlMs  = 0;
-static unsigned long gLastBrainMs = 0;
-static unsigned long gLastOledMs  = 0;
-static unsigned long gCtrlCount   = 0;
-static unsigned long gCtrlWinMs   = 0;
-static uint16_t      gCtrlHz      = 0;
+// Autonomous idle tank roam (bounded strictly inside ~15-30 cm) + silent cute phrases
+static unsigned long gNextRoamMs = 0;
+static uint8_t       gRoamStep   = 0;
+static uint16_t      gRoamMovesToday = 0;
+static uint8_t       gRoamLastDay    = 0;
+static const char* const CUTE_LINES[] = {
+  "Hi!", "Meow~", "Anyone here?", "Purr...", "Boop?", "*blink*", "Nya!", "Hehe!"
+};
+static const uint8_t CD_PRESETS_MIN[] = { 5, 10, 20, 30, 60 };
+static uint8_t gCdPresetIdx = 0;
 
-// ============================================================================
-//  Core 0 Task: Network, WebSockets, LittleFS Persistence & USB Serial Shell
-// ============================================================================
-static void netAndStorageTask(void* param) {
-  (void)param;
-  unsigned long lastSaveCheck = millis();
+enum NetOp : uint8_t {
+  NET_OP_NONE = 0,
+  NET_OP_FORCE_AP,
+  NET_OP_CONNECT_WIFI,
+  NET_OP_SYNC_NTP
+};
 
-  for (;;) {
-    unsigned long now = millis();
+static void triggerHappyWiggle() {
+  if (!gConfig.happyWiggleEnabled) return;
+  if (motion.isManualDriving() || motion.isMicroActive()) return;
+  motion.setMicroTank((gRoamStep % 2 == 0) ? 22 : -22, (gRoamStep % 2 == 0) ? -22 : 22, 160);
+  gRoamStep++;
+}
 
-    RobotSnapshot snapCopy;
-    portENTER_CRITICAL(&gCrossMux);
-    snapCopy = gSharedSnap;
-    portEXIT_CRITICAL(&gCrossMux);
+static void markActive(unsigned long now) {
+  gLastActivityMs = now;
+  oledUi.setDimmed(false);
+  gNextRoamMs = now + 35000UL + (millis() % 40000UL);
+}
 
-    netCockpit.tick(now, snapCopy);
-
-    NetSummary netInfo;
-    netCockpit.getNetSummary(netInfo);
-    portENTER_CRITICAL(&gCrossMux);
-    gSharedNet = netInfo;
-    portEXIT_CRITICAL(&gCrossMux);
-
-    serialCli.tick(snapCopy, netInfo);
-
-    // Handle deferred LittleFS journal writes
-    char jk[16], jd[64];
-    if (brain.popPendingJournal(jk, sizeof(jk), jd, sizeof(jd))) {
-      memoryFs.appendJournal(jk, jd);
-    }
-
-    // Handle deferred LittleFS macro loads
-    char mName[24];
-    bool mLoop = false;
-    if (!gPendingMacroReady && brain.popPendingMacroLoad(mName, sizeof(mName), mLoop)) {
-      MacroDef tmp;
-      if (memoryFs.loadMacro(mName, tmp)) {
-        portENTER_CRITICAL(&gCrossMux);
-        gPendingMacro      = tmp;
-        gPendingMacroLoop  = mLoop;
-        gPendingMacroReady = true;
-        portEXIT_CRITICAL(&gCrossMux);
-      } else {
-        CommandMsg msg{};
-        msg.type = CMD_SAY;
-        snprintf(msg.text, sizeof(msg.text), "No macro: %s", mName);
-        msg.i1 = 2000; msg.i2 = FACE_SAD;
-        xQueueSend(gCmdQueue, &msg, 0);
-      }
-    }
-
-    // Config save when changed
-    if (brain.consumeConfigDirty()) {
-      memoryFs.saveConfig(gConfig);
-    }
-
-    // Brain weights/stats periodic autosave (every 45 s if dirty)
-    if (now - lastSaveCheck >= BRAIN_AUTOSAVE_MS) {
-      lastSaveCheck = now;
-      if (brain.consumeBrainDirty()) {
-        memoryFs.saveBrain(brain.getBlob());
-      }
-    }
-
-    vTaskDelay(pdMS_TO_TICKS(5));
+static void postNetOp(NetOp op) {
+  if (gNetCmdQueue) {
+    uint8_t v = (uint8_t)op;
+    xQueueSend(gNetCmdQueue, &v, 0);
   }
 }
 
-// ============================================================================
-//  SETUP (runs on Core 1)
-// ============================================================================
-void setup() {
-  Serial.begin(115200);
-  delay(250);
-  Serial.printf("\n======== %s %s Awakening ========\n", NOBY_FW_NAME, NOBY_FW_VERSION);
+static void enterDeepSleepNow() {
+  Serial.println("[PWR] Entering deep sleep (OLED off, touchpad + alarm wake)...");
+  Serial.flush();
+  delay(40);
+  motion.forcePinsLowForSleep();
+  audioLed.setSleepLedsOff();
+  oledUi.powerOffForSleep();
+  bleCtrl.shutdownForSleep();
+  netCockpit.shutdownWifiForSleep();
+  rtcClock.savePersist();
 
-  // 1. Mount LittleFS & load configuration + seed factory macros
-  memoryFs.begin();
-  memoryFs.loadConfig(gConfig);
-  memoryFs.seedDefaultMacros();
-
-  // 2. Initialize real-time hardware subsystems
-  audioLed.begin(&gConfig);
-  motion.begin(&gConfig);
-  oledUi.begin(&gConfig);
-
-  String macroList[8];
-  int macroCnt = memoryFs.listMacros(macroList, 8);
-  oledUi.setMacroNames(macroList, macroCnt);
-
-  oledUi.showBootScreen("Booting subsystems...", "AP: Noby / noby.local");
-
-  touchDsp.begin(&gConfig);
-  brain.begin(&gConfig);
-
-  // 3. Create inter-core command queue & start Network/AI/FS on Core 0
-  gCmdQueue = xQueueCreate(24, sizeof(CommandMsg));
-  netCockpit.begin(&gConfig, gCmdQueue);
-  groqAi.begin(&gConfig, gCmdQueue);
-  serialCli.begin(&gConfig, gCmdQueue);
-
-  NetSummary netInit;
-  netCockpit.getNetSummary(netInit);
-  portENTER_CRITICAL(&gCrossMux);
-  gSharedNet = netInit;
-  portEXIT_CRITICAL(&gCrossMux);
-
-  // Show boot IP clearly on OLED small text before switching to live face
-  char ipLine[24];
-  snprintf(ipLine, sizeof(ipLine), "IP: %s", netInit.apIp);
-  oledUi.showBootScreen(ipLine, "Type 'help' on USB");
-
-  audioLed.playSound(SND_WAKE);
-  audioLed.setPattern(LED_PAT_BREATH);
-  oledUi.say("NobyOS 2.0 Ready!", 2400, FACE_AWAKE);
-
-  xTaskCreatePinnedToCore(
-    netAndStorageTask,
-    "NetStorage",
-    10240,
-    nullptr,
-    1,
-    nullptr,
-    0   // Core 0
-  );
-
-  unsigned long now = millis();
-  gLastCtrlMs  = now;
-  gLastBrainMs = now;
-  gLastOledMs  = now;
-  gCtrlWinMs   = now;
-
-  Serial.println("[SYS] Dual-core engine live. Type 'help' for Serial CLI.");
+  touchDsp.configureDeepSleepWakeup();
+  uint64_t nextAlarmUs = rtcClock.getNextAlarmWakeUs();
+  if (nextAlarmUs > 0) {
+    esp_sleep_enable_timer_wakeup(nextAlarmUs);
+  }
+  esp_deep_sleep_start();
 }
 
-// ============================================================================
-//  LOOP (Core 1 — Real-Time Robot Engine)
-// ============================================================================
+static void applyMenuAction(MenuActionId act, unsigned long now) {
+  switch (act) {
+    case MA_GO_CLOCK:     oledUi.setPage(PAGE_CLOCK); break;
+    case MA_GO_FACE:      oledUi.setPage(PAGE_FACE); break;
+    case MA_GO_STOPWATCH: oledUi.setPage(PAGE_STOPWATCH); break;
+    case MA_GO_COUNTDOWN: oledUi.setPage(PAGE_COUNTDOWN); break;
+    case MA_RESET_SW:
+      rtcClock.swReset();
+      oledUi.setPage(PAGE_STOPWATCH);
+      oledUi.showToast("SW Reset!", 1200);
+      break;
+    case MA_RESET_CD:
+      rtcClock.cdReset();
+      oledUi.setPage(PAGE_COUNTDOWN);
+      oledUi.showToast("Timer Reset!", 1200);
+      break;
+    case MA_GO_NET:       oledUi.setPage(PAGE_NET); netDiag.requestPingNow(); break;
+    case MA_GO_ALARMS:    oledUi.setPage(PAGE_ALARMS); break;
+    case MA_RUN_SPEEDTEST:
+      oledUi.setPage(PAGE_NET);
+      netDiag.requestSpeedTest();
+      oledUi.showToast("Speed test...", 1400);
+      break;
+    case MA_TOGGLE_ROAM:
+      gConfig.autoRoamEnabled = !gConfig.autoRoamEnabled;
+      memoryFs.saveConfig(gConfig);
+      oledUi.showToast(gConfig.autoRoamEnabled ? "Roam: ON" : "Roam: OFF", 1300);
+      break;
+    case MA_BLUETOOTH_INFO:
+      gConfig.bleEnabled = !gConfig.bleEnabled;
+      bleCtrl.setEnabled(gConfig.bleEnabled);
+      memoryFs.saveConfig(gConfig);
+      oledUi.showToast(gConfig.bleEnabled ? "BLE: ON" : "BLE: OFF", 1500);
+      break;
+    case MA_SLEEP_NOW:
+      gSleepPending = true;
+      break;
+    case MA_FORCE_AP:
+      postNetOp(NET_OP_FORCE_AP);
+      oledUi.setPage(PAGE_SETUP_AP);
+      oledUi.showToast("Setup AP Mode", 1500);
+      break;
+    default: break;
+  }
+  markActive(now);
+}
+
+static void handleGesture(const TouchGesture& g, unsigned long now) {
+  if (g.type == TG_PRESS || g.type == TG_RELEASE) {
+    if (g.type == TG_PRESS) {
+      markActive(now);
+      if (gConfig.pinkLedOnTouch) audioLed.pulsePink(240); // Pink LED on EVERY touch!
+      if (motion.isMicroActive()) motion.stopAll();
+      if (rtcClock.isAlarmRinging()) {
+        rtcClock.stopAlarm();
+        audioLed.stopAlarmBuzzer();
+        oledUi.setPage(PAGE_CLOCK);
+        oledUi.showToast("Alarm Stopped", 1500);
+      }
+    }
+    return;
+  }
+
+  markActive(now);
+  OledPage page = oledUi.getPage();
+
+  if (g.type == TG_CONNECT_WIFI) {
+    audioLed.setPattern(LED_PAT_WIFI, 2200);
+    postNetOp(NET_OP_CONNECT_WIFI);
+    oledUi.setPage(PAGE_NET);
+    oledUi.showToast("Connecting WiFi", 1800);
+    return;
+  }
+  if (g.type == TG_FORCE_AP) {
+    audioLed.setPattern(LED_PAT_WIFI, 2000);
+    postNetOp(NET_OP_FORCE_AP);
+    oledUi.setPage(PAGE_SETUP_AP);
+    oledUi.showToast("Setup AP Mode", 2000);
+    return;
+  }
+  if (g.type == TG_RESET_TIMER) {
+    if (page == PAGE_COUNTDOWN) {
+      rtcClock.cdReset();
+      oledUi.showToast("Timer Reset", 1200);
+    } else {
+      rtcClock.swReset();
+      oledUi.showToast("Stopwatch Reset", 1200);
+    }
+    audioLed.pulsePink(220);
+    return;
+  }
+
+  if (g.type == TG_HOLD_BACK) {
+    if (oledUi.isMenuActive()) oledUi.exitMenu();
+    else if (page == PAGE_FACE) oledUi.enterMenu();
+    else oledUi.setPage(PAGE_FACE);
+    audioLed.playSound(SND_CLICK);
+    return;
+  }
+
+  if (oledUi.isMenuActive()) {
+    if (g.type == TG_TAP && g.plate == PL_LEFT)  { oledUi.moveMenu(-1); audioLed.playSound(SND_CLICK); }
+    if (g.type == TG_TAP && g.plate == PL_RIGHT) { oledUi.moveMenu(1);  audioLed.playSound(SND_CLICK); }
+    if (g.type == TG_TAP && (g.plate == PL_CHEEK || g.plate == PL_HEAD)) {
+      applyMenuAction(oledUi.selectMenu(), now);
+      audioLed.playSound(SND_CONFIRM);
+    }
+    return;
+  }
+
+  if (g.type == TG_DOUBLE_TAP && g.plate == PL_HEAD) {
+    oledUi.setPage(PAGE_STOPWATCH);
+    audioLed.pulsePink(180);
+    return;
+  }
+
+  if (page == PAGE_FACE) {
+    if (g.type == TG_TAP && g.plate == PL_CHEEK) {
+      oledUi.setFace((gRoamStep % 2 == 0) ? FACE_HAPPY : FACE_GIGGLE, 2200);
+      oledUi.showToast((gRoamStep % 2 == 0) ? "Meow~" : "Hehe!", 1100);
+      triggerHappyWiggle();
+      audioLed.playSound(SND_HAPPY);
+    } else if (g.type == TG_TAP && g.plate == PL_HEAD) {
+      oledUi.setPage(PAGE_CLOCK);
+    } else if (g.type == TG_TAP && g.plate == PL_LEFT) {
+      oledUi.setGaze(-7.0f, 0.0f, 1200);
+    } else if (g.type == TG_TAP && g.plate == PL_RIGHT) {
+      oledUi.setGaze(7.0f, 0.0f, 1200);
+    }
+  } else if (page == PAGE_STOPWATCH) {
+    if (g.type == TG_TAP && g.plate == PL_CHEEK) {
+      rtcClock.swToggle();
+      audioLed.pulsePink(160);
+    } else if (g.type == TG_TAP && g.plate == PL_HEAD) {
+      rtcClock.swLap(); // Single crisp 4ms buzz!
+      audioLed.pulsePink(140);
+    } else if (g.type == TG_TAP && g.plate == PL_LEFT) {
+      oledUi.setPage(PAGE_CLOCK);
+    } else if (g.type == TG_TAP && g.plate == PL_RIGHT) {
+      oledUi.setPage(PAGE_COUNTDOWN);
+    }
+  } else if (page == PAGE_COUNTDOWN) {
+    if (g.type == TG_TAP && g.plate == PL_CHEEK) {
+      rtcClock.cdToggle();
+      audioLed.pulsePink(160);
+    } else if (g.type == TG_TAP && g.plate == PL_HEAD) {
+      // Offline preset cycling: 5m -> 10m -> 20m -> 30m -> 1h
+      gCdPresetIdx = (gCdPresetIdx + 1) % 5;
+      uint8_t mins = CD_PRESETS_MIN[gCdPresetIdx];
+      rtcClock.cdSet(mins / 60, mins % 60, 0);
+      char tbuf[16];
+      snprintf(tbuf, sizeof(tbuf), mins >= 60 ? "Set: 1 Hour" : "Set: %u min", mins);
+      oledUi.showToast(tbuf, 1100);
+    } else if (g.type == TG_TAP && g.plate == PL_LEFT) {
+      oledUi.setPage(PAGE_STOPWATCH);
+    } else if (g.type == TG_TAP && g.plate == PL_RIGHT) {
+      oledUi.setPage(PAGE_NET);
+      netDiag.requestPingNow();
+    }
+  } else {
+    const OledPage ring[5] = { PAGE_CLOCK, PAGE_STOPWATCH, PAGE_COUNTDOWN, PAGE_NET, PAGE_ALARMS };
+    int idx = 0;
+    for (int i = 0; i < 5; i++) if (ring[i] == page) idx = i;
+    if (g.type == TG_TAP && g.plate == PL_RIGHT) oledUi.setPage(ring[(idx + 1) % 5]);
+    else if (g.type == TG_TAP && g.plate == PL_LEFT) oledUi.setPage(ring[(idx + 4) % 5]);
+    else if (g.type == TG_TAP && g.plate == PL_CHEEK && page == PAGE_CLOCK) {
+      oledUi.setPage(PAGE_FACE);
+      oledUi.setFace(FACE_HAPPY, 1800);
+      audioLed.pulsePink(380);
+    } else if (g.type == TG_TAP && g.plate == PL_HEAD) {
+      oledUi.enterMenu();
+    }
+  }
+}
+
+static void processCommand(const CommandMsg& cmd, unsigned long now) {
+  switch (cmd.type) {
+    case CMD_DRIVE:
+      motion.setManualDrive(cmd.i1, cmd.i2);
+      markActive(now);
+      break;
+    case CMD_STOP:
+      motion.stopAll();
+      break;
+    case CMD_SET_PAGE:
+      oledUi.setPage((OledPage)clampI(cmd.i1, 0, PAGE_COUNT - 1));
+      markActive(now);
+      break;
+    case CMD_SET_FACE: {
+      FaceExpr fx = (FaceExpr)clampI(cmd.i1, 0, FACE_COUNT - 1);
+      oledUi.setPage(PAGE_FACE);
+      oledUi.setFace(fx, cmd.i2 > 0 ? cmd.i2 : 2400);
+      if (fx == FACE_HAPPY || fx == FACE_GIGGLE || fx == FACE_LOVE) {
+        triggerHappyWiggle();
+      }
+      markActive(now);
+      break;
+    }
+    case CMD_HAPPY:
+      oledUi.setPage(PAGE_FACE);
+      oledUi.setFace(FACE_HAPPY, 2400);
+      oledUi.showToast("Meow~", 1200);
+      triggerHappyWiggle();
+      audioLed.pulsePink(420);
+      audioLed.playSound(SND_HAPPY);
+      markActive(now);
+      break;
+    case CMD_SAY:
+      oledUi.setPage(PAGE_FACE);
+      oledUi.setFace(FACE_CURIOUS, 2000);
+      oledUi.showToast(cmd.text, 2200);
+      markActive(now);
+      break;
+    case CMD_SW_TOGGLE: rtcClock.swToggle(); markActive(now); break;
+    case CMD_SW_LAP:    rtcClock.swLap(); markActive(now); break;
+    case CMD_SW_RESET:  rtcClock.swReset(); markActive(now); break;
+    case CMD_CD_SET:    rtcClock.cdSet((uint8_t)cmd.i1, (uint8_t)cmd.i2, (uint8_t)cmd.f1); markActive(now); break;
+    case CMD_CD_TOGGLE: rtcClock.cdToggle(); markActive(now); break;
+    case CMD_CD_RESET:  rtcClock.cdReset(); markActive(now); break;
+    case CMD_ALARM_STOP:
+      rtcClock.stopAlarm();
+      audioLed.stopAlarmBuzzer();
+      if (oledUi.getPage() == PAGE_ALARM_RING) oledUi.setPage(PAGE_CLOCK);
+      markActive(now);
+      break;
+    case CMD_ALARM_TEST:
+      rtcClock.triggerTestAlarm();
+      oledUi.setPage(PAGE_ALARM_RING);
+      audioLed.startAlarmBuzzer();
+      markActive(now);
+      break;
+    case CMD_ALARM_SAVE: rtcClock.reloadAlarms(gAlarms); break;
+    case CMD_FORCE_AP:
+      postNetOp(NET_OP_FORCE_AP);
+      oledUi.setPage(PAGE_SETUP_AP);
+      markActive(now);
+      break;
+    case CMD_CONNECT_WIFI:
+      postNetOp(NET_OP_CONNECT_WIFI);
+      oledUi.setPage(PAGE_NET);
+      markActive(now);
+      break;
+    case CMD_SLEEP_NOW: gSleepPending = true; break;
+    case CMD_WAKE:      markActive(now); break;
+    case CMD_CALIBRATE_TOUCH:
+      touchDsp.startCalibration();
+      oledUi.showToast("Calibrating...", 1000);
+      markActive(now);
+      break;
+    case CMD_APPLY_CONFIG:
+      oledUi.applyContrast(gConfig.oledContrast);
+      bleCtrl.setEnabled(gConfig.bleEnabled);
+      netDiag.requestPingNow();
+      markActive(now);
+      break;
+    case CMD_SYNC_NTP:     postNetOp(NET_OP_SYNC_NTP); break;
+    case CMD_PING_NOW:     netDiag.requestPingNow(); break;
+    case CMD_SPEEDTEST_WAN: netDiag.requestSpeedTest(); markActive(now); break;
+    default: break;
+  }
+}
+
+static void tickAutoRoam(unsigned long now, const NetSummary& ns) {
+  if (!gConfig.autoRoamEnabled || rtcClock.isAlarmRinging() || rtcClock.swIsRunning()
+      || rtcClock.cdIsRunning() || motion.isManualDriving() || ns.apMode || oledUi.isMenuActive()) {
+    return;
+  }
+  // Reset daily move counter at midnight
+  ClockSnapshot cs;
+  rtcClock.snapshot(cs);
+  if (cs.day != gRoamLastDay) {
+    gRoamLastDay = cs.day;
+    gRoamMovesToday = 0;
+  }
+  if (now < gNextRoamMs) return;
+
+  uint32_t baseMs = (uint32_t)clampI(gConfig.roamIntervalMin, 1, 180) * 60000UL;
+  gNextRoamMs = now + baseMs + (millis() % 18000UL);
+
+  oledUi.setPage(PAGE_FACE);
+  uint8_t idx = (uint8_t)((now / 13) % (sizeof(CUTE_LINES) / sizeof(CUTE_LINES[0])));
+  FaceExpr faces[5] = { FACE_HAPPY, FACE_GIGGLE, FACE_LOVE, FACE_WINK, FACE_CURIOUS };
+  oledUi.setFace(faces[idx % 5], 2600);
+  oledUi.showToast(CUTE_LINES[idx], 1600);
+  audioLed.pulsePink(260);
+  audioLed.pulseSoftChirp(); // Strictly silent unless roamBuzzerEnabled == true
+
+  if (gConfig.roamMoveEnabled && gRoamMovesToday < gConfig.roamMaxMovesDay) {
+    gRoamMovesToday++;
+    switch (gRoamStep % 4) {
+      case 0: motion.setMicroTank( 22,  22, 180); break;
+      case 1: motion.setMicroTank(-22, -22, 180); break;
+      case 2: motion.setMicroTank( 24, -24, 170); break;
+      case 3: motion.setMicroTank(-24,  24, 170); break;
+    }
+    gRoamStep++;
+  }
+}
+
+static void netTask(void* arg) {
+  (void)arg;
+  netCockpit.begin(&gConfig, gAlarms, gWifiList, &gWifiCount, gCmdQueue, gNetStartInAp);
+  netDiag.startPingTask();
+
+  for (;;) {
+    unsigned long now = millis();
+    uint8_t op = 0;
+    if (gNetCmdQueue && xQueueReceive(gNetCmdQueue, &op, 0) == pdTRUE) {
+      if (op == NET_OP_FORCE_AP)          netCockpit.enterSetupApMode();
+      else if (op == NET_OP_CONNECT_WIFI) netCockpit.connectBestSavedWifi();
+      else if (op == NET_OP_SYNC_NTP) {
+        bool ok = rtcClock.syncFromNtp(gConfig.ntpServer);
+        Serial.printf("[CLK] NTP sync %s\n", ok ? "OK" : "FAILED");
+      }
+    }
+
+    RobotSnapshot snap;
+    portENTER_CRITICAL(&gCrossMux);
+    snap = gSharedSnap;
+    portEXIT_CRITICAL(&gCrossMux);
+
+    netCockpit.tick(now, snap);
+
+    NetSummary ns;
+    netCockpit.getNetSummary(ns);
+    portENTER_CRITICAL(&gCrossMux);
+    gSharedNet = ns;
+    portEXIT_CRITICAL(&gCrossMux);
+
+    vTaskDelay(pdMS_TO_TICKS(4));
+  }
+}
+
+static void buildSnapshot(unsigned long now, const NetSummary& net, RobotSnapshot& out) {
+  out.uptimeMs = now;
+  out.freeHeap = ESP.getFreeHeap();
+  out.cpuMhz   = getCpuFrequencyMhz();
+  out.oledFps  = oledUi.getFps();
+  out.wakeReason = gWakeReason;
+
+  uint32_t idleMs = now - gLastActivityMs;
+  uint32_t slpMs  = (uint32_t)gConfig.sleepTimeoutSec * 1000UL;
+  if (gConfig.sleepTimeoutSec == 0 || idleMs >= slpMs) out.sleepIdleRemainS = 0;
+  else out.sleepIdleRemainS = (uint16_t)((slpMs - idleMs) / 1000UL);
+
+  out.page = oledUi.getPage();
+  out.face = oledUi.getFace();
+  out.menuActive = oledUi.isMenuActive();
+  out.dimmed = false;
+  out.displayOff = false;
+  out.apMode = net.apMode;
+  out.chordActive = touchDsp.isChordActive();
+  out.chordPct = touchDsp.getChordPct();
+  strlcpy(out.chordHint, touchDsp.getChordHint(), sizeof(out.chordHint));
+  out.sayText[0] = '\0';
+
+  out.leftCmd  = motion.getLeftCmd();
+  out.rightCmd = motion.getRightCmd();
+  out.leftPwm  = motion.getLeftPwm();
+  out.rightPwm = motion.getRightPwm();
+  out.manualDriving = motion.isManualDriving();
+
+  for (int i = 0; i < TOUCH_COUNT; i++) {
+    out.touchActive[i] = touchDsp.isActive(i);
+    out.touchRaw[i]    = touchDsp.getRaw(i);
+    out.touchBase[i]   = touchDsp.getBase(i);
+  }
+  out.buzzerEnabled   = gConfig.buzzerEnabled;
+  out.bleEnabled      = bleCtrl.isEnabled();
+  out.bleConnected    = bleCtrl.isConnected();
+  out.autoRoamEnabled = gConfig.autoRoamEnabled;
+  out.roamMovesToday  = gRoamMovesToday;
+  out.roamMaxMovesDay = gConfig.roamMaxMovesDay;
+  out.ledD2Duty       = audioLed.getD2Duty();
+  out.ledD12Duty = audioLed.getD12Duty();
+  rtcClock.snapshot(out.clk);
+}
+
+void setup() {
+  Serial.begin(115200);
+  setCpuFrequencyMhz(CPU_ACTIVE_MHZ); // Steady 240 MHz — zero Wi-Fi PLL glitches!
+
+  esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+  if (cause == ESP_SLEEP_WAKEUP_TOUCHPAD)        gWakeReason = WAKE_TOUCH;
+  else if (cause == ESP_SLEEP_WAKEUP_TIMER)      gWakeReason = WAKE_ALARM_TIMER;
+  else if (cause == ESP_SLEEP_WAKEUP_UNDEFINED)  gWakeReason = WAKE_POWERON;
+  else                                           gWakeReason = WAKE_OTHER;
+
+  Serial.printf("\n[BOOT] %s v%s | Wake: %s\n", NOBY_FW_NAME, NOBY_FW_VERSION, wakeReasonToName(gWakeReason));
+
+  memoryFs.begin();
+  memoryFs.loadConfig(gConfig);
+  memoryFs.loadAlarms(gAlarms);
+  gWifiCount = memoryFs.loadWifiList(gWifiList, MAX_WIFI_PROFILES);
+
+  gCmdQueue = xQueueCreate(24, sizeof(CommandMsg));
+  gNetCmdQueue = xQueueCreate(8, sizeof(uint8_t));
+
+  motion.begin(&gConfig);
+  audioLed.begin(&gConfig);
+  touchDsp.begin(&gConfig);
+  rtcClock.begin(&gConfig, gAlarms);
+  netDiag.begin(&gConfig);
+  oledUi.begin(&gConfig);
+  bleCtrl.begin(&gConfig, gCmdQueue);
+  serialCli.begin(&gConfig, gAlarms, gWifiList, &gWifiCount, gCmdQueue);
+
+  gNetStartInAp = !memoryFs.hasSavedWifi(gWifiList, gWifiCount);
+
+  unsigned long now = millis();
+  gLastActivityMs = now;
+  gNextRoamMs = now + 40000UL;
+
+  if (gWakeReason == WAKE_ALARM_TIMER) {
+    rtcClock.triggerTestAlarm();
+    oledUi.setPage(PAGE_ALARM_RING);
+    audioLed.startAlarmBuzzer();
+  } else if (gNetStartInAp) {
+    oledUi.setPage(PAGE_SETUP_AP);
+  } else if (gConfig.bootToEyes) {
+    oledUi.setPage(PAGE_FACE);
+  } else {
+    oledUi.setPage(PAGE_CLOCK);
+    oledUi.setWakeSplash(now + WAKE_CLOCK_SPLASH_MS);
+  }
+
+  xTaskCreatePinnedToCore(netTask, "nettask", 8192, nullptr, 1, nullptr, 0);
+}
+
 void loop() {
   unsigned long now = millis();
 
-  // ---- 100 Hz Real-Time Control Tick ----
+  // Handle USB Serial CLI on Core 1 so it NEVER lags during Wi-Fi scans/speed tests!
+  RobotSnapshot curSnap;
+  NetSummary curNet;
+  portENTER_CRITICAL(&gCrossMux);
+  curSnap = gSharedSnap;
+  curNet  = gSharedNet;
+  portEXIT_CRITICAL(&gCrossMux);
+  serialCli.tick(curSnap, curNet);
+  bleCtrl.tick(now, curSnap, curNet);
+
+  CommandMsg cmd;
+  while (gCmdQueue && xQueueReceive(gCmdQueue, &cmd, 0) == pdTRUE) {
+    processCommand(cmd, now);
+  }
+
+  if (gSleepPending) {
+    gSleepPending = false;
+    enterDeepSleepNow();
+  }
+
   if (now - gLastCtrlMs >= CTRL_TICK_MS) {
     gLastCtrlMs = now;
-
-    // Drain commands from WebSocket / REST / Serial
-    CommandMsg cmd;
-    while (gCmdQueue && xQueueReceive(gCmdQueue, &cmd, 0) == pdTRUE) {
-      brain.dispatchCommand(cmd, now);
-    }
-
-    // Start any LittleFS macro loaded asynchronously by Core 0
-    if (gPendingMacroReady) {
-      MacroDef mCopy;
-      bool lp = false;
-      portENTER_CRITICAL(&gCrossMux);
-      mCopy = gPendingMacro;
-      lp    = gPendingMacroLoop;
-      gPendingMacroReady = false;
-      portEXIT_CRITICAL(&gCrossMux);
-      motion.startMacro(mCopy, lp);
-    }
-
     touchDsp.tick10ms(now);
     TouchGesture g;
-    while (touchDsp.popGesture(g)) {
-      brain.handleGesture(g, now);
+    while (touchDsp.popGesture(g)) handleGesture(g, now);
+
+    bool lapBuzzed = false, alarmTrig = false;
+    rtcClock.tick10ms(now, lapBuzzed, alarmTrig);
+    if (lapBuzzed) audioLed.pulseLap4ms();
+    if (alarmTrig) {
+      oledUi.setPage(PAGE_ALARM_RING);
+      audioLed.startAlarmBuzzer();
+      markActive(now);
     }
 
     motion.tick10ms(now);
     audioLed.tick10ms(now);
+  }
 
-    gCtrlCount++;
-    if (now - gCtrlWinMs >= 1000UL) {
-      gCtrlHz    = (uint16_t)gCtrlCount;
-      gCtrlCount = 0;
-      gCtrlWinMs = now;
+  if (oledUi.getPage() == PAGE_CLOCK && !oledUi.isWakeSplashActive(now)) {
+    static bool splashDone = false;
+    if (!splashDone && gWakeReason != WAKE_ALARM_TIMER && !gNetStartInAp) {
+      splashDone = true;
+      oledUi.setPage(PAGE_FACE);
     }
   }
 
-  // ---- 20 Hz Cognitive & Snapshot Tick ----
-  if (now - gLastBrainMs >= BRAIN_TICK_MS) {
-    gLastBrainMs = now;
-    brain.tick50ms(now);
+  tickAutoRoam(now, curNet);
 
+  if (gConfig.sleepTimeoutSec > 0
+      && !rtcClock.isAlarmRinging()
+      && !rtcClock.swIsRunning()
+      && !rtcClock.cdIsRunning()
+      && !motion.isManualDriving()
+      && !curNet.speedRunning
+      && !curNet.apMode) {
+    uint32_t idleMs = now - gLastActivityMs;
+    uint32_t sleepMs = (uint32_t)gConfig.sleepTimeoutSec * 1000UL;
+    if (sleepMs > OLED_DIM_LEAD_MS && idleMs >= (sleepMs - OLED_DIM_LEAD_MS) && idleMs < sleepMs) {
+      oledUi.setDimmed(true);
+    } else if (idleMs >= sleepMs) {
+      enterDeepSleepNow();
+    }
+  }
+
+  if (now - gLastOledMs >= OLED_TICK_MS) {
+    gLastOledMs = now;
     RobotSnapshot snap;
-    brain.copySnapshot(snap, gCtrlHz, oledUi.getFps());
+    buildSnapshot(now, curNet, snap);
     portENTER_CRITICAL(&gCrossMux);
     gSharedSnap = snap;
     portEXIT_CRITICAL(&gCrossMux);
+    oledUi.tick(now, snap, curNet, gAlarms);
   }
 
-  // ---- ~28 FPS OLED Display Tick ----
-  if (now - gLastOledMs >= OLED_TICK_MS) {
-    gLastOledMs = now;
-    RobotSnapshot snapCopy;
-    NetSummary netCopy;
-    portENTER_CRITICAL(&gCrossMux);
-    snapCopy = gSharedSnap;
-    netCopy  = gSharedNet;
-    portEXIT_CRITICAL(&gCrossMux);
-    oledUi.tick35ms(now, snapCopy, netCopy);
-  }
-
-  vTaskDelay(pdMS_TO_TICKS(1));
+  delay(1);
 }

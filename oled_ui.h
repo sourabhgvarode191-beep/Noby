@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-//  NobyOS 2.0 — 400 kHz I2C SSD1306 Engine: Vector Eyes + Small-Text HUD
+//  NobyOS 3.0 — Crisp Non-Overlapping SSD1306 UI (30–60 cm Readable)
 // ============================================================================
 
 #include "robot_types.h"
@@ -9,114 +9,99 @@
 #include <Adafruit_SSD1306.h>
 #include <Arduino.h>
 
-// Menu action callback emitted to Brain/Core1 when user activates an item via Touch Menu
 enum MenuActionId : uint8_t {
   MA_NONE = 0,
-  MA_NEXT_MODE,
-  MA_RUN_MACRO,
-  MA_TOGGLE_HUD,
-  MA_TOGGLE_SOUND,
-  MA_TOGGLE_INVERT,
-  MA_CALIBRATE_TOUCH,
-  MA_SLEEP_NOW
+  MA_GO_CLOCK,
+  MA_GO_FACE,
+  MA_GO_STOPWATCH,
+  MA_RESET_SW,
+  MA_GO_COUNTDOWN,
+  MA_RESET_CD,
+  MA_GO_NET,
+  MA_GO_ALARMS,
+  MA_RUN_SPEEDTEST,
+  MA_TOGGLE_ROAM,
+  MA_BLUETOOTH_INFO,
+  MA_SLEEP_NOW,
+  MA_FORCE_AP,
+  MA_COUNT
 };
 
 class OledUi {
 public:
   bool begin(const RobotConfig* cfg);
-  void tick35ms(unsigned long now, const RobotSnapshot& snap, const NetSummary& net);
+  void tick(unsigned long now, const RobotSnapshot& snap, const NetSummary& net, const AlarmItem alarms[MAX_ALARMS]);
 
-  // Face & gaze control
-  void setFace(FaceExpr expr, uint16_t holdMs = 1400);
-  void triggerBlink(uint16_t ms = 140);
-  void setGazeTarget(float gx, float gy, uint16_t holdMs = 0);
-  void showBootScreen(const char* line1, const char* line2);
-
-  // Small-text speech / card overlay
-  void say(const char* text, uint16_t durMs = 2800, FaceExpr withExpr = FACE_COUNT);
-  void clearText();
-  const char* activeText() const { return _textActive ? _textBuf : ""; }
-
-  // Pages & On-Robot Menu
   void setPage(OledPage p);
   OledPage getPage() const { return _page; }
   void enterMenu();
   void exitMenu();
   bool isMenuActive() const { return _menuActive; }
+  void moveMenu(int delta);
+  MenuActionId selectMenu();
 
-  // Returns true if touch gesture was consumed by menu/page UI
-  bool handleTouchForUi(const TouchGesture& g, MenuActionId& outAction, char* outArg, size_t argLen);
+  void setFace(FaceExpr expr, uint16_t holdMs = 1500);
+  void setGaze(float gx, float gy, uint16_t holdMs = 1200);
+  void showToast(const char* msg, uint16_t durMs = 1600);
+  void setWakeSplash(unsigned long untilMs) { _wakeSplashUntil = untilMs; }
+  bool isWakeSplashActive(unsigned long now) const { return (long)(_wakeSplashUntil - now) > 0; }
+  uint8_t getWakeSplashPct(unsigned long now) const;
 
-  // Power / Burn-in control
-  void wake();
+  void applyContrast(uint8_t val);
   void setDimmed(bool dim);
-  void setDisplayOff(bool off);
-  bool isDisplayOff() const { return _displayOff; }
+  void powerOffForSleep();
   uint16_t getFps() const { return _fps; }
-  FaceExpr getCurrentFace() const { return _curShownExpr; }
-
-  // Macro name list cache (refreshed by Core 0 / startup)
-  void setMacroNames(const String names[], int count);
+  FaceExpr getFace() const { return _curFace; }
 
 private:
-  struct EyeRig {
-    float w, h, r;
-    float lidTop, lidBot;
-    float slant;       // + inner down (angry), - outer down (sad)
-    float pupilR;
-    float lookX, lookY;
-  };
-
   Adafruit_SSD1306 _disp{SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1};
   const RobotConfig* _cfg = nullptr;
   bool _ok = false;
+  bool _dimmed = false;
+  bool _off = false;
+  uint8_t _appliedContrast = 0;
 
-  FaceExpr      _baseExpr = FACE_NEUTRAL;
-  FaceExpr      _ovrExpr  = FACE_NEUTRAL;
-  FaceExpr      _curShownExpr = FACE_NEUTRAL;
-  unsigned long _ovrUntil = 0;
-  unsigned long _blinkUntil = 0;
-  unsigned long _nextAutoBlink = 0;
-
-  EyeRig _curRig;
-  float  _gazeX = 0, _gazeY = 0;
-  float  _gazeTgtX = 0, _gazeTgtY = 0;
-  unsigned long _gazeHoldUntil = 0;
-  unsigned long _nextWander = 0;
-  float  _breathPhase = 0;
-
-  // Small text speech / card state
-  bool          _textActive = false;
-  char          _textBuf[64] = {0};
-  unsigned long _textUntil = 0;
-
-  // Pages & menu
-  OledPage _page = PAGE_FACE;
+  OledPage _page = PAGE_CLOCK;
   bool     _menuActive = false;
   uint8_t  _menuCursor = 0;
-  uint8_t  _macroPickIdx = 0;
-  char     _macroNames[8][24];
-  uint8_t  _macroCount = 0;
 
-  // Power & FPS
-  bool     _dimmed = false;
-  bool     _displayOff = false;
+  // Eyes rig
+  FaceExpr      _baseFace = FACE_NEUTRAL;
+  FaceExpr      _ovrFace  = FACE_NEUTRAL;
+  FaceExpr      _curFace  = FACE_NEUTRAL;
+  unsigned long _ovrUntil = 0;
+  unsigned long _nextBlink = 0;
+  unsigned long _blinkUntil = 0;
+  float _eyeH = 30.0f, _eyeW = 28.0f, _eyeR = 8.0f;
+  float _gazeX = 0.0f, _gazeY = 0.0f;
+  float _gazeTgtX = 0.0f, _gazeTgtY = 0.0f;
+  unsigned long _gazeHoldUntil = 0;
+  unsigned long _nextWander = 0;
+
+  // Wake splash & brief toast
+  unsigned long _wakeSplashUntil = 0;
+  bool          _toastActive = false;
+  char          _toastText[22] = {0};
+  unsigned long _toastUntil = 0;
+
+  // FPS
   uint16_t _fps = 0;
-  uint16_t _frameCounter = 0;
-  unsigned long _fpsWindowMs = 0;
+  uint16_t _frames = 0;
+  unsigned long _fpsWinMs = 0;
 
-  void setContrast(uint8_t val);
-  EyeRig targetRigForExpr(FaceExpr e) const;
-  FaceExpr resolveExpr(unsigned long now, const RobotSnapshot& snap);
-  void drawTopHud(const RobotSnapshot& snap, const NetSummary& net);
-  void drawFaceView(FaceExpr expr, const RobotSnapshot& snap, bool compactForSpeech);
-  void drawSpeechBar(const char* text);
-  void drawMultiLineNote(FaceExpr expr, const char* text);
-  void drawNetPage(const RobotSnapshot& snap, const NetSummary& net);
-  void drawBrainPage(const RobotSnapshot& snap);
-  void drawIoPage(const RobotSnapshot& snap);
-  void drawMenuPage(const RobotSnapshot& snap);
-  void drawBar(int x, int y, int w, int h, int pct);
+  void drawSignalBars(int x, int y, bool connected, int8_t rssi);
+  void drawBellIcon(int x, int y);
+  void drawClockPage(unsigned long now, const ClockSnapshot& clk, const NetSummary& net);
+  void drawFacePage(unsigned long now, const RobotSnapshot& snap);
+  void drawStopwatchPage(const ClockSnapshot& clk);
+  void drawCountdownPage(const ClockSnapshot& clk);
+  void drawNetPage(const NetSummary& net);
+  void drawAlarmsPage(const AlarmItem alarms[MAX_ALARMS]);
+  void drawSetupApPage(const NetSummary& net);
+  void drawAlarmRingPage(unsigned long now, const ClockSnapshot& clk);
+  void drawMenuPage();
+  void drawChordBar(const RobotSnapshot& snap);
+  void drawToast();
 };
 
 extern OledUi oledUi;

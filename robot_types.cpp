@@ -1,63 +1,39 @@
 #include "robot_types.h"
-#include <string.h>
 
+// Action mapping (physical wiring in touch_pins.txt: Cheek=33, Head=4, Right=32, Left=15):
+// After L<->R swap, then Cheek<->Right swap:
 const uint8_t TOUCH_PINS[TOUCH_COUNT] = {
-  TOUCH_PIN_0, TOUCH_PIN_1, TOUCH_PIN_2, TOUCH_PIN_3
+  TOUCH_PIN_LEFT,   // 0: GPIO 15 (T3) -> Cheek action
+  TOUCH_PIN_HEAD,   // 1: GPIO 4  (T0) -> Head action
+  TOUCH_PIN_CHEEK,  // 2: GPIO 33 (T8) -> Right action
+  TOUCH_PIN_RIGHT   // 3: GPIO 32 (T9) -> Left action
 };
 
-const char* modeToName(RobotMode m) {
-  static const char* const kNames[MODE_COUNT] = {
-    "COMPANION", "EXPLORER", "SENTRY", "GAME", "MACRO"
-  };
-  return (m < MODE_COUNT) ? kNames[m] : "UNKNOWN";
-}
-
-const char* modeToShort(RobotMode m) {
-  static const char* const kShort[MODE_COUNT] = {
-    "CMP", "EXP", "SNT", "GAM", "MCR"
-  };
-  return (m < MODE_COUNT) ? kShort[m] : "???";
-}
-
-const char* moodToName(MoodId m) {
-  static const char* const kNames[MOOD_COUNT] = {
-    "EUPHORIC", "HAPPY", "PLAYFUL", "CURIOUS", "CONTENT", "CALM",
-    "BORED", "LONELY", "ANXIOUS", "JEALOUS", "ANGRY", "SCARED",
-    "SAD", "SLEEPY", "DREAMING", "SURPRISED"
-  };
-  return (m < MOOD_COUNT) ? kNames[m] : "CALM";
-}
-
 const char* faceToName(FaceExpr f) {
-  static const char* const kNames[FACE_COUNT] = {
-    "NEUTRAL", "HAPPY", "ANGRY", "SAD", "SURPRISED", "BLINK",
-    "LOVE", "WINK", "SLEEPY", "COOL", "CUTE", "SCARED",
-    "DREAMING", "SUSPICIOUS", "EXCITED", "POUT", "AWAKE", "ALERT"
+  static const char* const names[FACE_COUNT] = {
+    "Neutral", "Happy", "Giggle", "Love", "Wink", "Blink", "Sleepy", "Curious", "Surprised"
   };
-  return (f < FACE_COUNT) ? kNames[f] : "NEUTRAL";
+  return (f < FACE_COUNT) ? names[f] : "Neutral";
 }
 
-const char* actionToName(AutoActionId a) {
-  static const char* const kNames[ACT_COUNT] = {
-    "explore", "nudge", "spin", "dance", "peek", "purr", "chirp", "retreat"
+const char* pageToName(OledPage p) {
+  static const char* const names[PAGE_COUNT] = {
+    "Clock", "Eyes", "Stopwatch", "Countdown", "Network",
+    "Alarms", "Setup AP", "Alarm Ring", "Menu"
   };
-  return (a < ACT_COUNT) ? kNames[a] : "none";
+  return (p < PAGE_COUNT) ? names[p] : "Clock";
 }
 
-const char* gestureToName(TouchGestureType g) {
-  switch (g) {
-    case TG_PRESS:       return "PRESS";
-    case TG_RELEASE:     return "RELEASE";
-    case TG_TAP:         return "TAP";
-    case TG_DOUBLE_TAP:  return "DOUBLE_TAP";
-    case TG_TRIPLE_TAP:  return "TRIPLE_TAP";
-    case TG_LONG_HOLD:   return "LONG_HOLD";
-    case TG_DEEP_HOLD:   return "DEEP_HOLD";
-    case TG_RAPID_POKE:  return "RAPID_POKE";
-    case TG_SWIPE_FWD:   return "SWIPE_FWD";
-    case TG_SWIPE_REV:   return "SWIPE_REV";
-    case TG_CHORD_PINCH: return "CHORD_PINCH";
-    case TG_CHORD_HUG:   return "CHORD_HUG";
-    default:             return "NONE";
+const char* wakeReasonToName(WakeReasonId w) {
+  switch (w) {
+    case WAKE_POWERON:     return "Power/Boot";
+    case WAKE_TOUCH:       return "Touch Plate";
+    case WAKE_ALARM_TIMER: return "Alarm Timer";
+    default:               return "Reset";
   }
+}
+
+const char* plateToName(uint8_t p) {
+  static const char* const names[TOUCH_COUNT] = { "Cheek", "Head", "Right", "Left" };
+  return (p < TOUCH_COUNT) ? names[p] : "?";
 }

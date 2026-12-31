@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-//  NobyOS 2.0 — USB Serial Command & Diagnostic Shell (115200 baud)
+//  NobyOS 3.2 — Fast Non-Blocking USB Serial Bridge (Runs on Core 1!)
 // ============================================================================
 
 #include "robot_types.h"
@@ -11,19 +11,21 @@
 
 class SerialCli {
 public:
-  void begin(RobotConfig* cfg, QueueHandle_t cmdQueue);
+  void begin(RobotConfig* cfg, AlarmItem alarms[MAX_ALARMS], WifiProfile wifiList[], int* wifiCount, QueueHandle_t cmdQueue);
   void tick(const RobotSnapshot& snap, const NetSummary& net);
 
 private:
-  RobotConfig*  _cfg  = nullptr;
+  RobotConfig*  _cfg = nullptr;
+  AlarmItem*    _alarms = nullptr;
+  WifiProfile*  _wifiList = nullptr;
+  int*          _wifiCount = nullptr;
   QueueHandle_t _cmdQ = nullptr;
-  char          _line[128];
-  uint8_t       _len = 0;
+  char _buf[1024];
+  size_t _pos = 0;
 
-  void execLine(char* line, const RobotSnapshot& snap, const NetSummary& net);
+  void execLine(const char* line, const RobotSnapshot& snap, const NetSummary& net);
   void sendCmd(const CommandMsg& cmd);
-  void printHelp();
-  void printStatus(const RobotSnapshot& snap, const NetSummary& net);
+  void handleJsonCmd(const char* json);
 };
 
 extern SerialCli serialCli;

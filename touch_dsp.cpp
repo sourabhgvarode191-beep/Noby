@@ -1,4 +1,5 @@
 #include "touch_dsp.h"
+#include <esp_sleep.h>
 #include <string.h>
 
 TouchDsp touchDsp;
@@ -10,26 +11,28 @@ void TouchDsp::begin(const RobotConfig* cfg) {
   memset(_candState, 0, sizeof(_candState));
   memset(_candCount, 0, sizeof(_candCount));
   memset(_pressStart, 0, sizeof(_pressStart));
-  memset(_longSent, 0, sizeof(_longSent));
-  memset(_deepSent, 0, sizeof(_deepSent));
+  memset(_holdBackSent, 0, sizeof(_holdBackSent));
   memset(_tapCount, 0, sizeof(_tapCount));
   memset(_tapDeadline, 0, sizeof(_tapDeadline));
-  memset(_pokeScore, 0, sizeof(_pokeScore));
-  memset(_intensity, 0, sizeof(_intensity));
 
+  // Take initial baseline quickly (fast boot for 5s clock splash)
   for (uint8_t i = 0; i < TOUCH_COUNT; i++) {
-    uint16_t v = 0;
-    for (int r = 0; r < 3; r++) v = touchRead(TOUCH_PINS[i]);
-    _hist[i][0] = _hist[i][1] = _hist[i][2] = v;
-    _rawFilt[i] = v;
-    _baseline[i] = clampF((float)v, 15.0f, 5000.0f);
+    uint32_t sum = 0;
+    for (int r = 0; r < 6; r++) {
+      uint16_t v = touchRead(TOUCH_PINS[i]);
+      sum += v;
+      _hist[i][r % 3] = v;
+    }
+    uint16_t avg = (uint16_t)(sum / 6);
+    _rawFilt[i] = avg;
+    _baseline[i] = clampF((float)avg, 12.0f, 5000.0f);
   }
-  startCalibration();
+  _calActive = false;
 }
 
 void TouchDsp::startCalibration() {
   _calActive = true;
-  _calStep   = 0;
+  _calStep = 0;
   memset(_calSum, 0, sizeof(_calSum));
   memset(_active, 0, sizeof(_active));
   memset(_tapCount, 0, sizeof(_tapCount));
@@ -43,10 +46,11 @@ uint16_t TouchDsp::median3(uint16_t a, uint16_t b, uint16_t c) const {
 }
 
 uint16_t TouchDsp::getPressThr(uint8_t i) const {
-  if (i >= TOUCH_COUNT) return 20;
-  uint8_t sens = _cfg ? clampI(_cfg->touchSensPct, 48, 92) : 76;
-  int thr = (int)(_baseline[i] * (float)sens / 100.0f);
-  return (uint16_t)clampI(thr, 6, 4500);
+  uint8_t sens = _cfg ? clampI(_cfg->touchSensPct, 50, 94) : TOUCH_DEFAULT_SENS;
+  int byPct = (int)(_baseline[i] * (float)sens / 100.0f);
+  int byAbs = (int)_baseline[i] - 6;  // Guarantee >= 6 count drop sensitivity
+  int thr = (byPct < byAbs) ? byPct : byAbs;
+  return (uint16_t)clampI(thr, 3, 4500);
 }
 
 void TouchDsp::pushGesture(TouchGestureType t, uint8_t plate, uint16_t holdMs) {
@@ -67,169 +71,156 @@ bool TouchDsp::popGesture(TouchGesture& out) {
   return true;
 }
 
-void TouchDsp::recordSwipeSample(uint8_t plate, unsigned long now) {
-  if (_swipeLen > 0 && _swipeHist[_swipeLen - 1] == plate) return;
-  if (_swipeLen == 4) {
-    for (int i = 0; i < 3; i++) {
-      _swipeHist[i] = _swipeHist[i + 1];
-      _swipeTs[i]   = _swipeTs[i + 1];
-    }
-    _swipeLen = 3;
-  }
-  _swipeHist[_swipeLen] = plate;
-  _swipeTs[_swipeLen]   = now;
-  _swipeLen++;
-
-  if (_swipeLen >= 3 && (now - _lastSwipeMs > 700)) {
-    uint8_t a = _swipeHist[_swipeLen - 3];
-    uint8_t b = _swipeHist[_swipeLen - 2];
-    uint8_t c = _swipeHist[_swipeLen - 1];
-    unsigned long span = now - _swipeTs[_swipeLen - 3];
-    if (span <= TOUCH_SWIPE_WIN_MS) {
-      if (a + 1 == b && b + 1 == c) {
-        _lastSwipeMs = now;
-        _swipeLen = 0;
-        pushGesture(TG_SWIPE_FWD, c, (uint16_t)span);
-      } else if (a == b + 1 && b == c + 1) {
-        _lastSwipeMs = now;
-        _swipeLen = 0;
-        pushGesture(TG_SWIPE_REV, c, (uint16_t)span);
-      }
-    }
-  }
-}
-
 void TouchDsp::tick10ms(unsigned long now) {
   _histPos = (_histPos + 1) % 3;
-  bool anyActive = false;
-
   for (uint8_t i = 0; i < TOUCH_COUNT; i++) {
-    uint16_t raw = touchRead(TOUCH_PINS[i]);
-    _hist[i][_histPos] = raw;
+    uint16_t r = touchRead(TOUCH_PINS[i]);
+    _hist[i][_histPos] = r;
     _rawFilt[i] = median3(_hist[i][0], _hist[i][1], _hist[i][2]);
   }
 
-  // Non-blocking calibration accumulator (40 samples * 10ms = 400ms)
   if (_calActive) {
-    for (uint8_t i = 0; i < TOUCH_COUNT; i++) {
-      _calSum[i] += _rawFilt[i];
-    }
+    for (uint8_t i = 0; i < TOUCH_COUNT; i++) _calSum[i] += _rawFilt[i];
     _calStep++;
-    if (_calStep >= 40) {
+    if (_calStep >= 25) {
       for (uint8_t i = 0; i < TOUCH_COUNT; i++) {
-        _baseline[i] = clampF((float)_calSum[i] / 40.0f, 15.0f, 5000.0f);
+        _baseline[i] = clampF((float)_calSum[i] / 25.0f, 12.0f, 5000.0f);
       }
       _calActive = false;
-      Serial.printf("[TOUCH] Calibrated baselines: %u %u %u %u\n",
-                    (unsigned)_baseline[0], (unsigned)_baseline[1],
-                    (unsigned)_baseline[2], (unsigned)_baseline[3]);
     }
     return;
   }
 
-  uint8_t sens = _cfg ? clampI(_cfg->touchSensPct, 48, 92) : 76;
-
+  // Update individual plate states with hysteresis & slow idle drift tracking
   for (uint8_t i = 0; i < TOUCH_COUNT; i++) {
-    // Exponential decay for sliding-window poke counter
-    _pokeScore[i] *= 0.996f;
+    uint16_t thr = getPressThr(i);
+    uint16_t relThr = (uint16_t)clampI((int)thr + 3, 5, (int)_baseline[i]);
+    bool rawDown = _active[i] ? (_rawFilt[i] < relThr) : (_rawFilt[i] < thr);
 
-    float base = _baseline[i];
-    uint16_t pThr = (uint16_t)clampI((int)(base * sens / 100.0f), 6, 4500);
-    uint16_t rThr = (uint16_t)clampI((int)(base * min(95, sens + 8) / 100.0f), pThr + 4, 4700);
-
-    bool sampleActive = _active[i] ? (_rawFilt[i] < rThr) : (_rawFilt[i] < pThr);
-
-    // 30ms debounce (3 consecutive samples)
-    if (sampleActive != _candState[i]) {
-      _candState[i] = sampleActive;
+    if (rawDown != _candState[i]) {
+      _candState[i] = rawDown;
       _candCount[i] = 1;
-    } else if (_candCount[i] < 3) {
+    } else if (_candCount[i] < 255) {
       _candCount[i]++;
     }
 
-    if (_candCount[i] >= 3 && _candState[i] != _active[i]) {
-      _active[i] = _candState[i];
-      if (_active[i]) {
+    if (_candCount[i] >= 3 && rawDown != _active[i]) {
+      _active[i] = rawDown;
+      if (rawDown) {
         _pressStart[i] = now;
-        _longSent[i]   = false;
-        _deepSent[i]   = false;
-        _lastAnyTouchMs = now;
+        _holdBackSent[i] = false;
         pushGesture(TG_PRESS, i, 0);
-        recordSwipeSample(i, now);
       } else {
-        uint16_t held = (uint16_t)min(65000UL, now - _pressStart[i]);
-        _lastAnyTouchMs = now;
+        uint16_t held = (uint16_t)(now - _pressStart[i]);
         pushGesture(TG_RELEASE, i, held);
-        if (held < TOUCH_TAP_MAX_MS) {
+        // Only emit tap if not part of an active chord or hold-back
+        bool suppress = _lr2sSent || _lr5sSent || _ch2sSent || _holdBackSent[i];
+        if (!suppress && held <= TOUCH_TAP_MAX_MS) {
           _tapCount[i]++;
           _tapDeadline[i] = now + TOUCH_MULTITAP_MS;
-          _pokeScore[i] += 1.0f;
-          if (_pokeScore[i] >= 4.2f) {
-            _pokeScore[i] -= 1.6f;
-            pushGesture(TG_RAPID_POKE, i, held);
-          }
         }
       }
     }
 
-    // Long / deep hold emission while held
-    if (_active[i]) {
-      anyActive = true;
-      _lastAnyTouchMs = now;
-      uint16_t held = (uint16_t)min(65000UL, now - _pressStart[i]);
-      if (!_longSent[i] && held >= TOUCH_LONG_HOLD_MS) {
-        _longSent[i] = true;
-        pushGesture(TG_LONG_HOLD, i, held);
-      }
-      if (!_deepSent[i] && held >= TOUCH_DEEP_HOLD_MS) {
-        _deepSent[i] = true;
-        pushGesture(TG_DEEP_HOLD, i, held);
-      }
+    // Slow adaptive baseline when untouched (never drifts downward during hold)
+    if (!_active[i] && _rawFilt[i] >= thr) {
+      _baseline[i] = _baseline[i] * 0.996f + (float)_rawFilt[i] * 0.004f;
     }
+  }
 
-    // Multi-tap window flush
-    if (_tapCount[i] > 0 && !_active[i] && now >= _tapDeadline[i]) {
-      uint8_t n = _tapCount[i];
-      _tapCount[i] = 0;
-      if (n == 1)      pushGesture(TG_TAP, i, 0);
-      else if (n == 2) pushGesture(TG_DOUBLE_TAP, i, 0);
-      else             pushGesture(TG_TRIPLE_TAP, i, 0);
+  // ---- Chord 1: Left + Right (2s = Wi-Fi Connect, 5s = Force Setup AP) ----
+  bool lrDown = _active[PL_LEFT] && _active[PL_RIGHT];
+  _chordActive = false;
+  _chordPct = 0;
+  _chordHint[0] = '\0';
+
+  if (lrDown) {
+    if (_lrStartMs == 0) {
+      _lrStartMs = now;
+      _lr2sSent = false;
+      _lr5sSent = false;
+      _tapCount[PL_LEFT] = 0;
+      _tapCount[PL_RIGHT] = 0;
     }
-
-    // Normalized contact intensity 0..100
-    if (_rawFilt[i] >= base) {
-      _intensity[i] = 0;
+    unsigned long held = now - _lrStartMs;
+    _chordActive = true;
+    if (held < TOUCH_CHORD_2S_MS) {
+      _chordPct = (uint8_t)((held * 100UL) / TOUCH_CHORD_2S_MS);
+      strlcpy(_chordHint, "WIFI 2s...", sizeof(_chordHint));
+    } else if (held < TOUCH_CHORD_5S_MS) {
+      if (!_lr2sSent) {
+        _lr2sSent = true;
+        pushGesture(TG_CONNECT_WIFI, (1 << PL_LEFT) | (1 << PL_RIGHT), (uint16_t)held);
+      }
+      _chordPct = (uint8_t)(((held - TOUCH_CHORD_2S_MS) * 100UL) / (TOUCH_CHORD_5S_MS - TOUCH_CHORD_2S_MS));
+      strlcpy(_chordHint, "SETUP AP 5s", sizeof(_chordHint));
     } else {
-      float frac = (base - (float)_rawFilt[i]) / max(10.0f, base * 0.55f);
-      _intensity[i] = (uint8_t)clampI((int)(frac * 100.0f), 0, 100);
-    }
-  }
-
-  // Dual chords
-  bool pinch = _active[1] && _active[2];
-  if (pinch && !_pinchLatched) {
-    _pinchLatched = true;
-    pushGesture(TG_CHORD_PINCH, 0x06, 0);
-  } else if (!pinch) {
-    _pinchLatched = false;
-  }
-
-  bool hug = _active[0] && _active[3];
-  if (hug && !_hugLatched) {
-    _hugLatched = true;
-    pushGesture(TG_CHORD_HUG, 0x09, 0);
-  } else if (!hug) {
-    _hugLatched = false;
-  }
-
-  // Slow adaptive baseline drift compensation only when idle > 1200ms
-  if (!anyActive && (now - _lastAnyTouchMs > 1200UL)) {
-    for (uint8_t i = 0; i < TOUCH_COUNT; i++) {
-      // Only adapt upward or gently toward stable idle reading
-      float diff = (float)_rawFilt[i] - _baseline[i];
-      if (fabsf(diff) < _baseline[i] * 0.35f) {
-        _baseline[i] = clampF(_baseline[i] + diff * 0.015f, 15.0f, 5000.0f);
+      if (!_lr5sSent) {
+        _lr5sSent = true;
+        pushGesture(TG_FORCE_AP, (1 << PL_LEFT) | (1 << PL_RIGHT), (uint16_t)held);
       }
+      _chordPct = 100;
+      strlcpy(_chordHint, "SETUP AP!", sizeof(_chordHint));
     }
+  } else {
+    _lrStartMs = 0;
+    if (!_active[PL_LEFT] && !_active[PL_RIGHT]) {
+      _lr2sSent = false;
+      _lr5sSent = false;
+    }
+  }
+
+  // ---- Chord 2: Cheek + Head (2s = Reset Stopwatch / Countdown) ----
+  bool chDown = _active[PL_CHEEK] && _active[PL_HEAD];
+  if (chDown && !lrDown) {
+    if (_chStartMs == 0) {
+      _chStartMs = now;
+      _ch2sSent = false;
+      _tapCount[PL_CHEEK] = 0;
+      _tapCount[PL_HEAD] = 0;
+    }
+    unsigned long held = now - _chStartMs;
+    _chordActive = true;
+    _chordPct = (uint8_t)clampI((int)((held * 100UL) / TOUCH_CHORD_2S_MS), 0, 100);
+    strlcpy(_chordHint, "RESET 2s", sizeof(_chordHint));
+    if (held >= TOUCH_CHORD_2S_MS && !_ch2sSent) {
+      _ch2sSent = true;
+      pushGesture(TG_RESET_TIMER, (1 << PL_CHEEK) | (1 << PL_HEAD), (uint16_t)held);
+      strlcpy(_chordHint, "RESET!", sizeof(_chordHint));
+    }
+  } else {
+    _chStartMs = 0;
+    if (!_active[PL_CHEEK] && !_active[PL_HEAD]) _ch2sSent = false;
+  }
+
+  // ---- Left Hold 800ms = Back ----
+  if (_active[PL_LEFT] && !lrDown && !_holdBackSent[PL_LEFT]) {
+    if ((now - _pressStart[PL_LEFT]) >= TOUCH_BACK_HOLD_MS) {
+      _holdBackSent[PL_LEFT] = true;
+      _tapCount[PL_LEFT] = 0;
+      pushGesture(TG_HOLD_BACK, PL_LEFT, (uint16_t)(now - _pressStart[PL_LEFT]));
+    }
+  }
+
+  // ---- Flush Tap / Double-Tap deadlines ----
+  for (uint8_t i = 0; i < TOUCH_COUNT; i++) {
+    if (_tapCount[i] > 0 && (long)(now - _tapDeadline[i]) >= 0) {
+      if (_tapCount[i] >= 2) {
+        pushGesture(TG_DOUBLE_TAP, i, 0);
+      } else {
+        pushGesture(TG_TAP, i, 0);
+      }
+      _tapCount[i] = 0;
+    }
+  }
+}
+
+void TouchDsp::configureDeepSleepWakeup() {
+  // Uses Arduino ESP32 core 3.x native touch-ng wakeup API (no legacy driver conflict)
+  for (uint8_t i = 0; i < TOUCH_COUNT; i++) {
+    uint16_t base = (uint16_t)_baseline[i];
+    if (base < 10) base = 40;
+    uint16_t wakeThr = (uint16_t)clampI((int)(base * 72 / 100), 4, (int)base - 5);
+    touchSleepWakeUpEnable(TOUCH_PINS[i], wakeThr);
   }
 }

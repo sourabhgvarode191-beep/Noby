@@ -1,9 +1,8 @@
 #include "net_cockpit.h"
 #include "web_assets.h"
 #include "memory_fs.h"
-#include "brain_ai.h"
-#include "groq_ai.h"
-#include "oled_ui.h"
+#include "rtc_clock.h"
+#include "net_diag.h"
 #include <WiFi.h>
 #include <WebServer.h>
 #include <DNSServer.h>
@@ -23,7 +22,10 @@ static WiFiClient wsClients[MAX_WS_CLIENTS];
 static RobotSnapshot gLatestSnap;
 static portMUX_TYPE  gSnapMux = portMUX_INITIALIZER_UNLOCKED;
 
-// ---- Tiny JSON extractors for WebSocket commands ----
+static uint8_t SPEED_CHUNK[4096];
+static bool    gSpeedChunkInit = false;
+
+// ---- Tiny JSON extractors ----
 static bool wsKeyPos(const char* s, const char* key, const char*& val) {
   char pat[24];
   snprintf(pat, sizeof(pat), "\"%s\"", key);
@@ -54,618 +56,562 @@ static int wsGetInt(const char* s, const char* key, int defVal) {
   return atoi(p);
 }
 
-static float wsGetFloat(const char* s, const char* key, float defVal) {
-  const char* p = nullptr;
-  if (!wsKeyPos(s, key, p)) return defVal;
-  return (float)atof(p);
+// ---- RFC 6455 helpers ----
+static void wsSendText(WiFiClient& c, const String& payload) {
+  size_t len = payload.length();
+  uint8_t hdr[4];
+  size_t hlen = 0;
+  hdr[0] = 0x81;
+  if (len <= 125) {
+    hdr[1] = (uint8_t)len;
+    hlen = 2;
+  } else if (len <= 65535) {
+    hdr[1] = 126;
+    hdr[2] = (uint8_t)(len >> 8);
+    hdr[3] = (uint8_t)(len & 0xFF);
+    hlen = 4;
+  } else return;
+  c.write(hdr, hlen);
+  c.write((const uint8_t*)payload.c_str(), len);
 }
 
-void NetCockpit::begin(RobotConfig* cfg, QueueHandle_t cmdQueue) {
-  _cfg  = cfg;
-  _cmdQ = cmdQueue;
-  memset(&gLatestSnap, 0, sizeof(gLatestSnap));
-
-  WiFi.mode(WIFI_AP_STA);
-  WiFi.setSleep(false); // crisp low-latency WS drive
-
-  const char* ssid = (_cfg && _cfg->apSsid[0]) ? _cfg->apSsid : DEFAULT_AP_SSID;
-  const char* pass = (_cfg && strlen(_cfg->apPass) >= 8) ? _cfg->apPass : DEFAULT_AP_PASS;
-  WiFi.softAP(ssid, pass);
-  Serial.printf("[NET] AP '%s' up at %s\n", ssid, WiFi.softAPIP().toString().c_str());
-
-  // Captive portal DNS
-  dnsServer.setErrorReplyCode(DNSReplyCode::NoError);
-  dnsServer.start(53, "*", WiFi.softAPIP());
-
-  reconnectSta();
-
-  if (MDNS.begin(MDNS_HOSTNAME)) {
-    MDNS.addService("http", "tcp", 80);
-    MDNS.addService("ws",   "tcp", WS_PORT);
-    _mdnsStarted = true;
-    Serial.printf("[NET] mDNS ready: http://%s.local\n", MDNS_HOSTNAME);
-  }
-
-  setupRoutes();
-  httpServer.begin();
-  wsServer.begin();
-  Serial.printf("[NET] HTTP :80 and WebSocket :%d started\n", WS_PORT);
-}
-
-void NetCockpit::reconnectSta() {
-  if (_cfg && _cfg->staSsid[0]) {
-    Serial.printf("[NET] Joining Wi-Fi STA '%s'...\n", _cfg->staSsid);
-    WiFi.begin(_cfg->staSsid, _cfg->staPass);
-    _staConnecting = true;
-  } else {
-    WiFi.disconnect(false);
-    _staConnecting = false;
-  }
-}
-
-void NetCockpit::sendCmd(const CommandMsg& cmd) {
-  if (_cmdQ) {
-    xQueueSend(_cmdQ, &cmd, 0);
-  }
-}
-
-void NetCockpit::getNetSummary(NetSummary& out) const {
-  out.staConnected = (WiFi.status() == WL_CONNECTED);
-  strlcpy(out.apIp,  WiFi.softAPIP().toString().c_str(), sizeof(out.apIp));
-  if (out.staConnected) {
-    strlcpy(out.staIp, WiFi.localIP().toString().c_str(), sizeof(out.staIp));
-  } else {
-    out.staIp[0] = '\0';
-  }
-  out.wsClients = _wsCount;
-  char dummyReply[8];
-  uint32_t dummySeq = 0;
-  groqAi.copyStatus(out.groqReady, out.groqBusy, out.groqStatus, sizeof(out.groqStatus),
-                    dummyReply, sizeof(dummyReply), dummySeq);
-}
-
-String NetCockpit::buildStatusJson(const RobotSnapshot& s, bool compactForWs) {
-  bool aiR = false, aiB = false;
-  char aiSt[24] = {0}, aiRep[192] = {0};
-  uint32_t aiId = 0;
-  groqAi.copyStatus(aiR, aiB, aiSt, sizeof(aiSt), aiRep, sizeof(aiRep), aiId);
-
-  String j;
-  j.reserve(compactForWs ? 680 : 920);
-  j = "{";
-  j += "\"m\":"    + String((int)s.mode) + ",";
-  j += "\"mood\":" + String((int)s.mood) + ",";
-  j += "\"face\":" + String((int)s.face) + ",";
-  j += "\"pg\":"   + String((int)s.oledPage) + ",";
-  j += "\"fps\":"  + String(s.oledFps) + ",";
-  j += "\"heap\":" + String((unsigned)(s.freeHeap / 1024)) + ",";
-  j += "\"lc\":"   + String(s.leftCmd) + ",\"rc\":" + String(s.rightCmd) + ",";
-  j += "\"gSc\":"  + String(s.gameScore) + ",\"gHi\":" + String(s.gameHighScore) + ",";
-  j += "\"snt\":"  + String(s.sentryTriggers) + ",";
-  j += "\"steps\":" + String(s.trainSteps) + ",";
-  j += "\"why\":\"" + MemoryFs::jsonEscape(s.lastActionWhy) + "\",";
-  j += "\"txt\":\"" + MemoryFs::jsonEscape(s.activeText) + "\",";
-  j += "\"aiR\":"   + String(aiR ? 1 : 0) + ",";
-  j += "\"aiB\":"   + String(aiB ? 1 : 0) + ",";
-  j += "\"aiSt\":\""+ MemoryFs::jsonEscape(aiSt) + "\",";
-  j += "\"aiId\":"  + String((unsigned long)aiId) + ",";
-  j += "\"aiTxt\":\""+ MemoryFs::jsonEscape(aiRep) + "\",";
-
-  j += "\"emo\":[";
-  j += String(s.happiness, 2) + "," + String(s.curiosity, 2) + ",";
-  j += String(s.energy, 2)    + "," + String(s.affection, 2) + ",";
-  j += String(s.anger, 2)     + "," + String(s.fear, 2) + ",";
-  j += String(s.boredom, 2)   + "," + String(s.loneliness, 2) + "],";
-
-  j += "\"probs\":[";
-  for (int i = 0; i < ACT_COUNT; i++) {
-    j += String(s.actionProbs[i], 2);
-    if (i + 1 < ACT_COUNT) j += ",";
-  }
-  j += "],";
-
-  j += "\"ta\":[";
-  for (int i = 0; i < TOUCH_COUNT; i++) {
-    j += (s.touchActive[i] ? "1" : "0");
-    if (i + 1 < TOUCH_COUNT) j += ",";
-  }
-  j += "],\"tr\":[";
-  for (int i = 0; i < TOUCH_COUNT; i++) {
-    j += String(s.touchRaw[i]);
-    if (i + 1 < TOUCH_COUNT) j += ",";
-  }
-  j += "],\"ti\":[";
-  for (int i = 0; i < TOUCH_COUNT; i++) {
-    j += String(s.touchIntensity[i]);
-    if (i + 1 < TOUCH_COUNT) j += ",";
-  }
-  j += "]";
-
-  if (!compactForWs) {
-    j += ",\"uptime\":" + String(s.uptimeMs);
-    j += ",\"modeName\":\"" + String(modeToName(s.mode)) + "\"";
-    j += ",\"moodName\":\"" + String(moodToName(s.mood)) + "\"";
-    j += ",\"faceName\":\"" + String(faceToName(s.face)) + "\"";
-    j += ",\"imu\":" + String(s.imuPresent ? "true" : "false");
-    j += ",\"apIp\":\"" + WiFi.softAPIP().toString() + "\"";
-    j += ",\"staIp\":\"" + (WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String("")) + "\"";
-  }
-
-  j += "}";
-  return j;
-}
-
-void NetCockpit::handleWsCommand(const char* json) {
-  char cmdName[24] = {0};
-  if (!wsGetStr(json, "cmd", cmdName, sizeof(cmdName))) return;
-
-  CommandMsg m;
-  memset(&m, 0, sizeof(m));
-
-  if (strcmp(cmdName, "drive") == 0) {
-    m.type = CMD_DRIVE;
-    m.i1 = wsGetInt(json, "x", 0);
-    m.i2 = wsGetInt(json, "y", 0);
-  } else if (strcmp(cmdName, "stop") == 0) {
-    m.type = CMD_STOP;
-  } else if (strcmp(cmdName, "say") == 0) {
-    m.type = CMD_SAY;
-    wsGetStr(json, "text", m.text, sizeof(m.text));
-    m.i1 = wsGetInt(json, "ms", 3000);
-    m.i2 = wsGetInt(json, "face", 255);
-  } else if (strcmp(cmdName, "face") == 0) {
-    m.type = CMD_SET_FACE;
-    m.i1 = wsGetInt(json, "v", 0);
-    m.i2 = wsGetInt(json, "ms", 2000);
-  } else if (strcmp(cmdName, "mode") == 0) {
-    m.type = CMD_SET_MODE;
-    m.i1 = wsGetInt(json, "v", 0);
-  } else if (strcmp(cmdName, "page") == 0) {
-    m.type = CMD_SET_PAGE;
-    m.i1 = wsGetInt(json, "v", 0);
-  } else if (strcmp(cmdName, "reward") == 0) {
-    m.type = CMD_REWARD;
-    m.f1 = wsGetFloat(json, "f", 0.0f);
-  } else if (strcmp(cmdName, "pet") == 0) {
-    m.type = CMD_PET;
-  } else if (strcmp(cmdName, "tickle") == 0) {
-    m.type = CMD_TICKLE;
-  } else if (strcmp(cmdName, "blink") == 0) {
-    m.type = CMD_BLINK;
-  } else if (strcmp(cmdName, "beep") == 0) {
-    m.type = CMD_PLAY_SOUND;
-    m.i1 = SND_CURIOUS;
-  } else if (strcmp(cmdName, "rtttl") == 0) {
-    m.type = CMD_PLAY_RTTTL;
-    wsGetStr(json, "text", m.text, sizeof(m.text));
-  } else if (strcmp(cmdName, "led") == 0) {
-    m.type = CMD_LED_TOGGLE;
-    m.i1 = wsGetInt(json, "v", 0);
-  } else if (strcmp(cmdName, "cal") == 0) {
-    m.type = CMD_CALIBRATE_TOUCH;
-  } else if (strcmp(cmdName, "ask") == 0) {
-    char q[160] = {0};
-    wsGetStr(json, "text", q, sizeof(q));
-    RobotSnapshot snap;
-    portENTER_CRITICAL(&gSnapMux); snap = gLatestSnap; portEXIT_CRITICAL(&gSnapMux);
-    groqAi.enqueueChat(q, snap);
-    return;
-  } else if (strcmp(cmdName, "ai_macro") == 0) {
-    char desc[160] = {0};
-    wsGetStr(json, "text", desc, sizeof(desc));
-    RobotSnapshot snap;
-    portENTER_CRITICAL(&gSnapMux); snap = gLatestSnap; portEXIT_CRITICAL(&gSnapMux);
-    groqAi.enqueueMacroGen(desc, snap);
-    return;
-  } else {
-    return;
-  }
-  sendCmd(m);
-}
-
-static bool performWsHandshake(WiFiClient& cli) {
-  unsigned long deadline = millis() + 200;
-  String key;
-  bool isUpgrade = false;
-
-  while (cli.connected() && millis() < deadline) {
-    if (!cli.available()) { delay(1); continue; }
-    String line = cli.readStringUntil('\n');
-    line.trim();
-    if (line.length() == 0) break;
-    if (line.startsWith("Upgrade:") || line.startsWith("upgrade:")) {
-      if (line.indexOf("websocket") >= 0 || line.indexOf("Websocket") >= 0) isUpgrade = true;
-    } else if (line.startsWith("Sec-WebSocket-Key:") || line.startsWith("sec-websocket-key:")) {
-      int col = line.indexOf(':');
-      if (col >= 0) {
-        key = line.substring(col + 1);
+static bool wsHandshake(WiFiClient& c) {
+  String key, line;
+  unsigned long deadline = millis() + 350;
+  while (millis() < deadline) {
+    if (!c.available()) { delay(1); continue; }
+    char ch = (char)c.read();
+    if (ch == '\r') continue;
+    if (ch == '\n') {
+      if (line.length() == 0) break;
+      if (line.startsWith("Sec-WebSocket-Key:") || line.startsWith("sec-websocket-key:")) {
+        key = line.substring(line.indexOf(':') + 1);
         key.trim();
       }
-    }
+      line = "";
+    } else line += ch;
   }
-  if (!isUpgrade || key.length() == 0) return false;
-
-  String concat = key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-  uint8_t sha[20];
-  mbedtls_sha1((const unsigned char*)concat.c_str(), concat.length(), sha);
-  String accept = base64::encode(sha, 20);
-
-  cli.print("HTTP/1.1 101 Switching Protocols\r\n"
-            "Upgrade: websocket\r\n"
-            "Connection: Upgrade\r\n"
-            "Sec-WebSocket-Accept: " + accept + "\r\n\r\n");
+  if (!key.length()) return false;
+  String magic = key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+  uint8_t hash[20];
+  mbedtls_sha1((const unsigned char*)magic.c_str(), magic.length(), hash);
+  String accept = base64::encode(hash, 20);
+  c.printf("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", accept.c_str());
+  c.setNoDelay(true);
   return true;
 }
 
-void NetCockpit::pollWebSockets(unsigned long now) {
-  (void)now;
-  // Accept new incoming WebSocket connections
-  WiFiClient incoming = wsServer.accept();
-  if (incoming) {
-    incoming.setTimeout(150);
-    if (performWsHandshake(incoming)) {
+static int wsReadTextFrame(WiFiClient& c, char* out, size_t maxLen) {
+  if (c.available() < 2) return 0;
+  uint8_t b0 = (uint8_t)c.read();
+  uint8_t b1 = (uint8_t)c.read();
+  uint8_t opcode = b0 & 0x0F;
+  if (opcode == 0x8) return -1;
+  bool masked = (b1 & 0x80) != 0;
+  uint32_t len = b1 & 0x7F;
+  if (len == 126) {
+    unsigned long dl = millis() + 40;
+    while (c.available() < 2 && millis() < dl) delay(1);
+    if (c.available() < 2) return -1;
+    len = ((uint32_t)c.read() << 8) | (uint32_t)c.read();
+  } else if (len == 127) return -1;
+  uint8_t mask[4] = {0};
+  if (masked) {
+    unsigned long dl = millis() + 40;
+    while (c.available() < 4 && millis() < dl) delay(1);
+    if (c.available() < 4) return -1;
+    c.read(mask, 4);
+  }
+  if (len >= maxLen) len = maxLen - 1;
+  size_t got = 0;
+  unsigned long dl = millis() + 80;
+  while (got < len && millis() < dl) {
+    if (c.available()) {
+      uint8_t ch = (uint8_t)c.read();
+      if (masked) ch ^= mask[got % 4];
+      out[got++] = (char)ch;
+    } else delay(1);
+  }
+  out[got] = '\0';
+  return (opcode == 0x1) ? (int)got : 0;
+}
+
+void NetCockpit::begin(RobotConfig* cfg, AlarmItem alarms[MAX_ALARMS], WifiProfile wifiList[], int* wifiCount, QueueHandle_t cmdQueue, bool startInApMode) {
+  _cfg = cfg;
+  _alarms = alarms;
+  _wifiList = wifiList;
+  _wifiCount = wifiCount;
+  _cmdQ = cmdQueue;
+  _lastHttpActivityMs = millis();
+  memset(&gLatestSnap, 0, sizeof(gLatestSnap));
+
+  WiFi.persistent(false);
+  setupRoutes();
+
+  if (startInApMode || !_wifiList || !_wifiCount || !memoryFs.hasSavedWifi(_wifiList, *_wifiCount)) {
+    enterSetupApMode();
+  } else {
+    connectBestSavedWifi();
+  }
+
+  // Must start servers AFTER WiFi.mode() initializes lwIP!
+  httpServer.begin();
+  wsServer.begin();
+}
+
+void NetCockpit::enterSetupApMode() {
+  netDiag.setPaused(true);
+  _apMode = false;
+  _staConnecting = false;
+  for (int i = 0; i < MAX_WS_CLIENTS; i++) {
+    if (wsClients[i]) wsClients[i].stop();
+  }
+  if (_dnsStarted) { dnsServer.stop(); _dnsStarted = false; }
+
+  WiFi.disconnect(false, false);
+  delay(60);
+  WiFi.mode(WIFI_OFF);
+  delay(150);
+  WiFi.mode(WIFI_AP);
+  delay(120);
+  WiFi.setSleep(false);
+  WiFi.softAPConfig(IPAddress(192,168,4,1), IPAddress(192,168,4,1), IPAddress(255,255,255,0));
+
+  const char* ssid = (_cfg && _cfg->apSsid[0]) ? _cfg->apSsid : DEFAULT_AP_SSID;
+  const char* pass = (_cfg && strlen(_cfg->apPass) >= 8) ? _cfg->apPass : DEFAULT_AP_PASS;
+  bool ok = WiFi.softAP(ssid, pass, 6, 0, 4);
+  if (!ok) {
+    delay(200);
+    WiFi.mode(WIFI_AP);
+    delay(120);
+    ok = WiFi.softAP(ssid, pass, 6, 0, 4);
+  }
+  WiFi.setTxPower(WIFI_POWER_19_5dBm);
+  delay(80);
+  _apMode = ok;
+  strlcpy(_curSsid, ssid, sizeof(_curSsid));
+
+  if (ok && !_dnsStarted) {
+    dnsServer.setErrorReplyCode(DNSReplyCode::NoError);
+    dnsServer.start(53, "*", WiFi.softAPIP());
+    _dnsStarted = true;
+  }
+  if (ok && !_mdnsStarted && MDNS.begin(MDNS_HOSTNAME)) {
+    MDNS.addService("http", "tcp", 80);
+    MDNS.addService("ws", "tcp", WS_PORT);
+    _mdnsStarted = true;
+  }
+  Serial.printf("[NET] Setup AP '%s' ok=%d ch=6 tx=19.5dBm ip=%s\n",
+                ssid, ok ? 1 : 0, WiFi.softAPIP().toString().c_str());
+}
+
+void NetCockpit::startCandidate(int pos) {
+  if (!_wifiList || pos < 0 || pos >= _candCount) return;
+  int p = _candOrder[pos];
+  strlcpy(_curSsid, _wifiList[p].ssid, sizeof(_curSsid));
+  _staConnecting = true;
+  _ntpSyncedThisConn = false;
+  _staAttemptStartMs = millis();
+  WiFi.disconnect(false, false);
+  delay(40);
+  WiFi.begin(_wifiList[p].ssid, _wifiList[p].pass);
+  Serial.printf("[NET] Trying (%d/%d) '%s'...\n", pos + 1, _candCount, _curSsid);
+}
+
+void NetCockpit::connectBestSavedWifi() {
+  int cnt = _wifiCount ? *_wifiCount : 0;
+  if (!_wifiList || !memoryFs.hasSavedWifi(_wifiList, cnt)) {
+    enterSetupApMode();
+    return;
+  }
+
+  netDiag.setPaused(true);
+  _apMode = false;
+  if (_dnsStarted) { dnsServer.stop(); _dnsStarted = false; }
+  WiFi.softAPdisconnect(true);
+  delay(50);
+  WiFi.mode(WIFI_STA);
+  delay(80);
+  WiFi.setSleep(false);
+  WiFi.setAutoReconnect(true);
+
+  // Scan nearby networks and rank ALL matching saved profiles strongest-first
+  int bestRssi[MAX_WIFI_PROFILES];
+  bool seen[MAX_WIFI_PROFILES];
+  for (int p = 0; p < cnt; p++) { bestRssi[p] = -999; seen[p] = false; }
+
+  int n = WiFi.scanNetworks(false, false, false, 180);
+  for (int i = 0; i < n; i++) {
+    String ss = WiFi.SSID(i);
+    int rssi = WiFi.RSSI(i);
+    for (int p = 0; p < cnt; p++) {
+      if (_wifiList[p].ssid[0] && ss == _wifiList[p].ssid && rssi > bestRssi[p]) {
+        bestRssi[p] = rssi;
+        seen[p] = true;
+      }
+    }
+  }
+  WiFi.scanDelete();
+
+  _candCount = 0;
+  bool used[MAX_WIFI_PROFILES] = {false};
+  // First add visible saved networks sorted strongest RSSI -> weakest
+  while (_candCount < cnt) {
+    int pick = -1;
+    int pickRssi = -999;
+    for (int p = 0; p < cnt; p++) {
+      if (!used[p] && seen[p] && bestRssi[p] > pickRssi) {
+        pickRssi = bestRssi[p];
+        pick = p;
+      }
+    }
+    if (pick < 0) break;
+    used[pick] = true;
+    _candOrder[_candCount++] = pick;
+  }
+  // Then append saved networks not visible (hidden SSIDs or temporary dip)
+  for (int p = 0; p < cnt; p++) {
+    if (!used[p] && _wifiList[p].ssid[0]) {
+      _candOrder[_candCount++] = p;
+    }
+  }
+
+  _candIdx = 0;
+  if (_candCount == 0) {
+    enterSetupApMode();
+    return;
+  }
+  startCandidate(0);
+}
+
+void NetCockpit::shutdownWifiForSleep() {
+  netDiag.setPaused(true);
+  for (int i = 0; i < MAX_WS_CLIENTS; i++) {
+    if (wsClients[i]) wsClients[i].stop();
+  }
+  if (_dnsStarted) { dnsServer.stop(); _dnsStarted = false; }
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+}
+
+void NetCockpit::sendCmd(const CommandMsg& cmd) {
+  if (_cmdQ) xQueueSend(_cmdQ, &cmd, 0);
+}
+
+void NetCockpit::getNetSummary(NetSummary& out) const {
+  out.apMode = _apMode;
+  out.staConnected = (WiFi.status() == WL_CONNECTED);
+  out.staConnecting = _staConnecting;
+  out.rssi = out.staConnected ? (int8_t)WiFi.RSSI() : 0;
+  strlcpy(out.ssid, out.staConnected ? WiFi.SSID().c_str() : _curSsid, sizeof(out.ssid));
+  strlcpy(out.apIp, _apMode ? WiFi.softAPIP().toString().c_str() : "", sizeof(out.apIp));
+  strlcpy(out.staIp, out.staConnected ? WiFi.localIP().toString().c_str() : "", sizeof(out.staIp));
+  out.wsClients = _wsCount;
+  out.lastHttpActivityMs = _lastHttpActivityMs;
+
+  NetDiagState ds;
+  netDiag.getState(ds);
+  out.pingOk = ds.pingOk;
+  out.lastPingMs = ds.lastPingMs;
+  out.avgPingMs = ds.avgPingMs;
+  out.lossPct = ds.lossPct;
+  out.downMbps = ds.downMbps;
+  out.upMbps = ds.upMbps;
+  out.speedRunning = ds.speedRunning;
+  strlcpy(out.pingTarget, ds.pingIp, sizeof(out.pingTarget));
+  strlcpy(out.speedStatus, ds.speedStatus, sizeof(out.speedStatus));
+}
+
+void NetCockpit::handleWsCommand(const char* json) {
+  touchActivity();
+  char c[20] = {0};
+  if (!wsGetStr(json, "c", c, sizeof(c))) return;
+  CommandMsg m{};
+  if      (!strcmp(c, "drive"))     { m.type = CMD_DRIVE; m.i1 = wsGetInt(json, "x", 0); m.i2 = wsGetInt(json, "y", 0); }
+  else if (!strcmp(c, "stop"))      { m.type = CMD_STOP; }
+  else if (!strcmp(c, "happy"))     { m.type = CMD_HAPPY; }
+  else if (!strcmp(c, "face"))      { m.type = CMD_SET_FACE; m.i1 = wsGetInt(json, "v", 0); m.i2 = wsGetInt(json, "ms", 2400); }
+  else if (!strcmp(c, "say"))       { m.type = CMD_SAY; wsGetStr(json, "t", m.text, sizeof(m.text)); }
+  else if (!strcmp(c, "page"))      { m.type = CMD_SET_PAGE; m.i1 = wsGetInt(json, "v", 0); }
+  else if (!strcmp(c, "sw_tog"))    { m.type = CMD_SW_TOGGLE; }
+  else if (!strcmp(c, "sw_lap"))    { m.type = CMD_SW_LAP; }
+  else if (!strcmp(c, "sw_rst"))    { m.type = CMD_SW_RESET; }
+  else if (!strcmp(c, "cd_set"))    { m.type = CMD_CD_SET; m.i1 = wsGetInt(json, "h", 0); m.i2 = wsGetInt(json, "m", 0); m.f1 = (float)wsGetInt(json, "s", 0); }
+  else if (!strcmp(c, "cd_tog"))    { m.type = CMD_CD_TOGGLE; }
+  else if (!strcmp(c, "cd_rst"))    { m.type = CMD_CD_RESET; }
+  else if (!strcmp(c, "alarmstop")) { m.type = CMD_ALARM_STOP; }
+  else if (!strcmp(c, "alarmtest")) { m.type = CMD_ALARM_TEST; }
+  else if (!strcmp(c, "ap"))        { m.type = CMD_FORCE_AP; }
+  else if (!strcmp(c, "connect"))   { m.type = CMD_CONNECT_WIFI; }
+  else if (!strcmp(c, "sleep"))     { m.type = CMD_SLEEP_NOW; }
+  else if (!strcmp(c, "cal"))       { m.type = CMD_CALIBRATE_TOUCH; }
+  else if (!strcmp(c, "ntp"))       { m.type = CMD_SYNC_NTP; }
+  else if (!strcmp(c, "ping"))      { m.type = CMD_PING_NOW; }
+  else if (!strcmp(c, "speedwan"))  { m.type = CMD_SPEEDTEST_WAN; }
+  else return;
+  sendCmd(m);
+}
+
+void NetCockpit::pollWebSockets() {
+  if (wsServer.hasClient()) {
+    WiFiClient nc = wsServer.available();
+    if (nc && wsHandshake(nc)) {
       bool placed = false;
       for (int i = 0; i < MAX_WS_CLIENTS; i++) {
         if (!wsClients[i] || !wsClients[i].connected()) {
-          if (wsClients[i]) wsClients[i].stop();
-          wsClients[i] = incoming;
+          wsClients[i] = nc;
           wsClients[i].setNoDelay(true);
           placed = true;
+          touchActivity();
           break;
         }
       }
-      if (!placed) incoming.stop();
-    } else {
-      incoming.stop();
-    }
+      if (!placed) nc.stop();
+    } else nc.stop();
   }
 
-  uint8_t activeCnt = 0;
+  uint8_t count = 0;
+  char rxBuf[192];
   for (int i = 0; i < MAX_WS_CLIENTS; i++) {
-    WiFiClient& c = wsClients[i];
-    if (!c || !c.connected()) {
-      if (c) c.stop();
-      continue;
-    }
-    activeCnt++;
-
-    while (c.available() >= 2) {
-      uint8_t b0 = c.read();
-      uint8_t b1 = c.read();
-      uint8_t opcode = b0 & 0x0F;
-      bool masked = (b1 & 0x80) != 0;
-      uint16_t len = b1 & 0x7F;
-
-      if (len == 126) {
-        if (c.available() < 2) break;
-        len = ((uint16_t)c.read() << 8) | c.read();
-      } else if (len == 127 || len > 512) {
-        c.stop();
-        break;
-      }
-
-      uint8_t mask[4] = {0, 0, 0, 0};
-      if (masked) {
-        if (c.available() < 4) break;
-        c.readBytes(mask, 4);
-      }
-
-      char payload[513];
-      if (len > 0) {
-        size_t got = c.readBytes((uint8_t*)payload, len);
-        if (got != len) { c.stop(); break; }
-        if (masked) {
-          for (uint16_t k = 0; k < len; k++) payload[k] ^= mask[k & 3];
-        }
-      }
-      payload[len] = '\0';
-
-      if (opcode == 0x8) { // Close
-        c.stop();
-        break;
-      } else if (opcode == 0x9) { // Ping -> Pong
-        uint8_t pong[2] = { 0x8A, 0x00 };
-        c.write(pong, 2);
-      } else if (opcode == 0x1 && len > 0) { // Text
-        handleWsCommand(payload);
+    if (wsClients[i] && wsClients[i].connected()) {
+      count++;
+      while (wsClients[i].available() >= 2) {
+        int r = wsReadTextFrame(wsClients[i], rxBuf, sizeof(rxBuf));
+        if (r < 0) { wsClients[i].stop(); count--; break; }
+        if (r > 0) handleWsCommand(rxBuf);
       }
     }
   }
-  _wsCount = activeCnt;
+  _wsCount = count;
+}
+
+String NetCockpit::buildStatusJson(const RobotSnapshot& snap) {
+  NetSummary ns;
+  getNetSummary(ns);
+  const ClockSnapshot& c = snap.clk;
+  char buf[580];
+  snprintf(buf, sizeof(buf),
+    "{\"h12\":%u,\"min\":%u,\"sec\":%u,\"pm\":%u,\"day\":%u,\"mon\":%u,\"yr\":%u,\"wd\":%u,"
+    "\"ntp\":%u,\"rs\":%.6f,\"err\":%ld,\"sc\":%lu,"
+    "\"swRun\":%u,\"swMs\":%lu,\"swLaps\":%lu,"
+    "\"cdRun\":%u,\"cdMs\":%lu,\"cdTot\":%lu,"
+    "\"cpu\":%u,\"heap\":%lu,\"slpR\":%u,\"wk\":\"%s\","
+    "\"ap\":%u,\"sta\":%u,\"rssi\":%d,\"ssid\":\"%s\",\"ip\":\"%s\","
+    "\"pOk\":%u,\"pMs\":%.1f,\"pAvg\":%.1f,\"pLoss\":%u,"
+    "\"dl\":%.2f,\"ul\":%.2f,\"spSt\":\"%s\","
+    "\"lCmd\":%d,\"rCmd\":%d,\"roam\":%u,\"rmToday\":%u,\"rmMax\":%u,\"ble\":%u,\"bleC\":%u,"
+    "\"ta\":[%u,%u,%u,%u],\"tr\":[%u,%u,%u,%u],\"tb\":[%u,%u,%u,%u]}",
+    c.hour12, c.minute, c.second, c.isPm ? 1 : 0, c.day, c.month, c.year, c.wday,
+    c.ntpSynced ? 1 : 0, c.rtcScale, (long)c.lastErrMs, (unsigned long)c.syncCount,
+    c.swRunning ? 1 : 0, (unsigned long)c.swElapsedMs, (unsigned long)c.swTotalLaps,
+    c.cdRunning ? 1 : 0, (unsigned long)c.cdRemainMs, (unsigned long)c.cdTotalMs,
+    snap.cpuMhz, (unsigned long)snap.freeHeap, snap.sleepIdleRemainS, wakeReasonToName(snap.wakeReason),
+    ns.apMode ? 1 : 0, ns.staConnected ? 1 : 0, (int)ns.rssi, ns.ssid,
+    ns.staConnected ? ns.staIp : ns.apIp,
+    ns.pingOk ? 1 : 0, ns.lastPingMs, ns.avgPingMs, ns.lossPct,
+    ns.downMbps, ns.upMbps, ns.speedStatus,
+    (int)snap.leftCmd, (int)snap.rightCmd, snap.autoRoamEnabled ? 1 : 0,
+    snap.roamMovesToday, snap.roamMaxMovesDay, snap.bleEnabled ? 1 : 0, snap.bleConnected ? 1 : 0,
+    snap.touchActive[0]?1:0, snap.touchActive[1]?1:0, snap.touchActive[2]?1:0, snap.touchActive[3]?1:0,
+    snap.touchRaw[0], snap.touchRaw[1], snap.touchRaw[2], snap.touchRaw[3],
+    snap.touchBase[0], snap.touchBase[1], snap.touchBase[2], snap.touchBase[3]
+  );
+  return String(buf);
 }
 
 void NetCockpit::broadcastTelemetry(const RobotSnapshot& snap) {
   if (_wsCount == 0) return;
-  String json = buildStatusJson(snap, true);
-  size_t len = json.length();
-  uint8_t hdr[4];
-  size_t hLen = 0;
-  hdr[0] = 0x81; // FIN + text frame
-  if (len <= 125) {
-    hdr[1] = (uint8_t)len;
-    hLen = 2;
-  } else {
-    hdr[1] = 126;
-    hdr[2] = (uint8_t)(len >> 8);
-    hdr[3] = (uint8_t)(len & 0xFF);
-    hLen = 4;
-  }
-
+  String j = buildStatusJson(snap);
   for (int i = 0; i < MAX_WS_CLIENTS; i++) {
-    WiFiClient& c = wsClients[i];
-    if (c && c.connected()) {
-      c.write(hdr, hLen);
-      c.write((const uint8_t*)json.c_str(), len);
-    }
+    if (wsClients[i] && wsClients[i].connected()) wsSendText(wsClients[i], j);
   }
 }
 
 void NetCockpit::setupRoutes() {
-  httpServer.on("/", HTTP_GET, []() {
-    httpServer.send_P(200, "text/html", WEB_COCKPIT_HTML);
+  httpServer.on("/", HTTP_GET, [this]() {
+    touchActivity();
+    httpServer.send_P(200, "text/html", INDEX_HTML);
   });
 
-  // Captive portal auto-detection endpoints
-  auto portalRedirect = []() {
-    httpServer.sendHeader("Location", String("http://") + WiFi.softAPIP().toString() + "/", true);
-    httpServer.send(302, "text/plain", "");
-  };
-  httpServer.on("/generate_204", portalRedirect);
-  httpServer.on("/hotspot-detect.html", portalRedirect);
-  httpServer.on("/ncsi.txt", portalRedirect);
-  httpServer.onNotFound([]() {
-    httpServer.send_P(200, "text/html", WEB_COCKPIT_HTML);
+  httpServer.onNotFound([this]() {
+    touchActivity();
+    if (_apMode) {
+      httpServer.sendHeader("Location", String("http://") + WiFi.softAPIP().toString() + "/", true);
+      httpServer.send(302, "text/plain", "");
+    } else httpServer.send(404, "text/plain", "Not found");
   });
 
-  httpServer.on("/status", HTTP_GET, [this]() {
+  httpServer.on("/api/status", HTTP_GET, [this]() {
+    touchActivity();
     RobotSnapshot snap;
-    portENTER_CRITICAL(&gSnapMux);
-    snap = gLatestSnap;
-    portEXIT_CRITICAL(&gSnapMux);
-    httpServer.send(200, "application/json", buildStatusJson(snap, false));
+    portENTER_CRITICAL(&gSnapMux); snap = gLatestSnap; portEXIT_CRITICAL(&gSnapMux);
+    httpServer.send(200, "application/json", buildStatusJson(snap));
   });
 
-  // ---- v1 & backward-compatible action endpoints ----
-  httpServer.on("/api/drive", HTTP_GET, [this]() {
-    CommandMsg m{}; m.type = CMD_DRIVE;
-    m.i1 = httpServer.hasArg("x") ? httpServer.arg("x").toInt() : 0;
-    m.i2 = httpServer.hasArg("y") ? httpServer.arg("y").toInt() : 0;
-    sendCmd(m);
-    httpServer.send(200, "text/plain", "OK");
+  httpServer.on("/api/history", HTTP_GET, [this]() {
+    touchActivity();
+    httpServer.send(200, "application/json", netDiag.getHistoryJson());
   });
 
-  httpServer.on("/api/stop", HTTP_GET, [this]() {
-    CommandMsg m{}; m.type = CMD_STOP; sendCmd(m);
-    httpServer.send(200, "text/plain", "OK");
+  httpServer.on("/api/cmd", HTTP_POST, [this]() {
+    touchActivity();
+    if (httpServer.hasArg("plain")) handleWsCommand(httpServer.arg("plain").c_str());
+    httpServer.send(200, "application/json", "{\"ok\":true}");
   });
 
-  httpServer.on("/api/pet", HTTP_GET, [this]() {
-    CommandMsg m{}; m.type = CMD_PET; sendCmd(m);
-    httpServer.send(200, "text/plain", "OK");
+  httpServer.on("/api/config", HTTP_GET, [this]() {
+    touchActivity();
+    httpServer.send(200, "application/json", memoryFs.serializeConfigJson(*_cfg));
   });
 
-  httpServer.on("/api/tickle", HTTP_GET, [this]() {
-    CommandMsg m{}; m.type = CMD_TICKLE; sendCmd(m);
-    httpServer.send(200, "text/plain", "OK");
+  httpServer.on("/api/config", HTTP_POST, [this]() {
+    touchActivity();
+    if (!httpServer.hasArg("plain")) { httpServer.send(400, "text/plain", "Bad body"); return; }
+    memoryFs.applyConfigJson(httpServer.arg("plain"), *_cfg);
+    _cfg->firstBootDone = true;
+    memoryFs.saveConfig(*_cfg);
+    CommandMsg m{}; m.type = CMD_APPLY_CONFIG; sendCmd(m);
+    httpServer.send(200, "application/json", "{\"ok\":true}");
   });
 
-  httpServer.on("/api/blink", HTTP_GET, [this]() {
-    CommandMsg m{}; m.type = CMD_BLINK; sendCmd(m);
-    httpServer.send(200, "text/plain", "OK");
+  httpServer.on("/api/wifi", HTTP_GET, [this]() {
+    touchActivity();
+    httpServer.send(200, "application/json", memoryFs.serializeWifiJson(_wifiList, _wifiCount ? *_wifiCount : 0, true));
   });
 
-  httpServer.on("/api/beep", HTTP_GET, [this]() {
-    CommandMsg m{}; m.type = CMD_PLAY_SOUND; m.i1 = SND_CURIOUS; sendCmd(m);
-    httpServer.send(200, "text/plain", "OK");
-  });
-
-  httpServer.on("/api/calibrate", HTTP_GET, [this]() {
-    CommandMsg m{}; m.type = CMD_CALIBRATE_TOUCH; sendCmd(m);
-    httpServer.send(200, "text/plain", "OK");
-  });
-
-  httpServer.on("/api/buzzer/toggle", HTTP_GET, [this]() {
-    CommandMsg m{}; m.type = CMD_BUZZER_TOGGLE; sendCmd(m);
-    httpServer.send(200, "text/plain", "OK");
-  });
-
-  httpServer.on("/api/led/d2/toggle", HTTP_GET, [this]() {
-    CommandMsg m{}; m.type = CMD_LED_TOGGLE; m.i1 = 0; sendCmd(m);
-    httpServer.send(200, "text/plain", "OK");
-  });
-
-  httpServer.on("/api/led/d12/toggle", HTTP_GET, [this]() {
-    CommandMsg m{}; m.type = CMD_LED_TOGGLE; m.i1 = 1; sendCmd(m);
-    httpServer.send(200, "text/plain", "OK");
-  });
-
-  httpServer.on("/api/memory/reset", HTTP_GET, [this]() {
-    CommandMsg m{}; m.type = CMD_RESET_BRAIN; sendCmd(m);
-    httpServer.send(200, "text/plain", "OK");
-  });
-
-  // Legacy /api/face/<name> route compatibility
-  static const struct { const char* path; FaceExpr expr; } kFaceRoutes[] = {
-    { "/api/face/happy",      FACE_HAPPY },
-    { "/api/face/angry",      FACE_ANGRY },
-    { "/api/face/surprised",  FACE_SURPRISED },
-    { "/api/face/sad",        FACE_SAD },
-    { "/api/face/love",       FACE_LOVE },
-    { "/api/face/scared",     FACE_SCARED },
-    { "/api/face/suspicious", FACE_SUSPICIOUS },
-    { "/api/face/excited",    FACE_EXCITED },
-    { "/api/face/wink",       FACE_WINK },
-    { "/api/face/sleepy",     FACE_SLEEPY },
-    { "/api/face/cool",       FACE_COOL },
-    { "/api/face/cute",       FACE_CUTE }
-  };
-  for (const auto& r : kFaceRoutes) {
-    FaceExpr fe = r.expr;
-    httpServer.on(r.path, HTTP_GET, [this, fe]() {
-      CommandMsg m{}; m.type = CMD_SET_FACE; m.i1 = fe; m.i2 = 2000;
-      sendCmd(m);
-      httpServer.send(200, "text/plain", "OK");
-    });
-  }
-
-  // ---- v1 Rich REST API ----
-  httpServer.on("/api/v1/say", HTTP_GET, [this]() {
-    CommandMsg m{}; m.type = CMD_SAY;
-    if (httpServer.hasArg("text")) strlcpy(m.text, httpServer.arg("text").c_str(), sizeof(m.text));
-    m.i1 = httpServer.hasArg("ms") ? httpServer.arg("ms").toInt() : 3200;
-    m.i2 = httpServer.hasArg("face") ? httpServer.arg("face").toInt() : 255;
-    sendCmd(m);
-    httpServer.send(200, "text/plain", "OK");
-  });
-
-  httpServer.on("/api/v1/mode", HTTP_GET, [this]() {
-    CommandMsg m{}; m.type = CMD_SET_MODE;
-    m.i1 = httpServer.hasArg("m") ? httpServer.arg("m").toInt() : 0;
-    sendCmd(m);
-    httpServer.send(200, "text/plain", "OK");
-  });
-
-  httpServer.on("/api/v1/reward", HTTP_GET, [this]() {
-    CommandMsg m{}; m.type = CMD_REWARD;
-    m.f1 = httpServer.hasArg("r") ? httpServer.arg("r").toFloat() : 1.0f;
-    sendCmd(m);
-    httpServer.send(200, "text/plain", "OK");
-  });
-
-  httpServer.on("/api/v1/config", HTTP_GET, [this]() {
-    if (!_cfg) { httpServer.send(500, "text/plain", "No config"); return; }
-    httpServer.send(200, "application/json", memoryFs.serializeConfigJson(*_cfg, true));
-  });
-
-  httpServer.on("/api/v1/config", HTTP_POST, [this]() {
-    if (!_cfg || !httpServer.hasArg("plain")) {
+  httpServer.on("/api/wifi", HTTP_POST, [this]() {
+    touchActivity();
+    if (!httpServer.hasArg("plain") || !_wifiList || !_wifiCount) {
       httpServer.send(400, "text/plain", "Bad body");
       return;
     }
-    char oldSsid[33], oldPass[65];
-    strlcpy(oldSsid, _cfg->staSsid, sizeof(oldSsid));
-    strlcpy(oldPass, _cfg->staPass, sizeof(oldPass));
+    static WifiProfile tmp[MAX_WIFI_PROFILES];
+    int newCnt = memoryFs.applyWifiJson(httpServer.arg("plain"), _wifiList, *_wifiCount, tmp, MAX_WIFI_PROFILES);
+    memcpy(_wifiList, tmp, sizeof(WifiProfile) * MAX_WIFI_PROFILES);
+    *_wifiCount = newCnt;
+    memoryFs.saveWifiList(_wifiList, *_wifiCount);
+    httpServer.send(200, "application/json", "{\"ok\":true}");
+  });
 
-    memoryFs.applyConfigJson(httpServer.arg("plain"), *_cfg);
+  httpServer.on("/api/alarms", HTTP_GET, [this]() {
+    touchActivity();
+    httpServer.send(200, "application/json", memoryFs.serializeAlarmsJson(_alarms));
+  });
+
+  httpServer.on("/api/alarms", HTTP_POST, [this]() {
+    touchActivity();
+    if (!httpServer.hasArg("plain")) { httpServer.send(400, "text/plain", "Bad body"); return; }
+    memoryFs.applyAlarmsJson(httpServer.arg("plain"), _alarms);
+    memoryFs.saveAlarms(_alarms);
+    CommandMsg m{}; m.type = CMD_ALARM_SAVE; sendCmd(m);
+    httpServer.send(200, "application/json", "{\"ok\":true}");
+  });
+
+  httpServer.on("/api/laps", HTTP_GET, [this]() {
+    touchActivity();
+    httpServer.send(200, "application/json", rtcClock.swLapsJson());
+  });
+
+  httpServer.on("/api/wifi/scan", HTTP_GET, [this]() {
+    touchActivity();
+    netDiag.setPaused(true);
+    if (_apMode) { WiFi.mode(WIFI_AP_STA); delay(60); }
+    int n = WiFi.scanNetworks(false, false, false, 180);
+    String j = "[";
+    int out = 0;
+    for (int i = 0; i < n && out < 16; i++) {
+      String ss = WiFi.SSID(i);
+      if (!ss.length()) continue;
+      if (out > 0) j += ",";
+      j += "{\"ssid\":\"" + MemoryFs::jsonEscape(ss.c_str()) + "\",\"rssi\":" + String(WiFi.RSSI(i)) + "}";
+      out++;
+    }
+    j += "]";
+    WiFi.scanDelete();
+    if (_apMode) { WiFi.mode(WIFI_AP); WiFi.setTxPower(WIFI_POWER_19_5dBm); }
+    else netDiag.setPaused(false);
+    httpServer.send(200, "application/json", j);
+  });
+
+  httpServer.on("/api/speed/down", HTTP_GET, [this]() {
+    touchActivity();
+    if (!gSpeedChunkInit) { memset(SPEED_CHUNK, 0xA5, sizeof(SPEED_CHUNK)); gSpeedChunkInit = true; }
+    int kb = httpServer.hasArg("kb") ? clampI(httpServer.arg("kb").toInt(), 64, 2048) : 512;
+    size_t total = (size_t)kb * 1024UL;
+    WiFiClient c = httpServer.client();
+    c.setNoDelay(true);
+    c.printf("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %u\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", (unsigned)total);
+    size_t sent = 0;
+    while (sent < total && c.connected()) {
+      size_t chunk = (total - sent > sizeof(SPEED_CHUNK)) ? sizeof(SPEED_CHUNK) : (total - sent);
+      size_t w = c.write(SPEED_CHUNK, chunk);
+      if (w == 0) break;
+      sent += w;
+    }
+    c.flush();
+    c.stop();
+  });
+
+  static uint32_t s_upBytes = 0;
+  static uint32_t s_upStartMs = 0;
+  httpServer.on("/api/speed/up", HTTP_POST, [this]() {
+    touchActivity();
+    uint32_t dt = millis() - s_upStartMs;
+    if (dt > 0 && s_upBytes > 0) {
+      float upMbps = ((float)s_upBytes * 8.0f) / ((float)dt * 1000.0f);
+      netDiag.setLanSpeedResult(-1.0f, upMbps);
+    }
+    httpServer.send(200, "application/json", "{\"ok\":true}");
+  }, [this]() {
+    touchActivity();
+    HTTPUpload& up = httpServer.upload();
+    if (up.status == UPLOAD_FILE_START) { s_upBytes = 0; s_upStartMs = millis(); }
+    else if (up.status == UPLOAD_FILE_WRITE) { s_upBytes += up.currentSize; }
+  });
+
+  httpServer.on("/api/speed/report", HTTP_POST, [this]() {
+    touchActivity();
+    float dl = httpServer.hasArg("dl") ? httpServer.arg("dl").toFloat() : -1.0f;
+    float ul = httpServer.hasArg("ul") ? httpServer.arg("ul").toFloat() : -1.0f;
+    netDiag.setLanSpeedResult(dl, ul);
+    httpServer.send(200, "application/json", "{\"ok\":true}");
+  });
+
+  httpServer.on("/api/backup", HTTP_GET, [this]() {
+    touchActivity();
+    String j = "{\"config\":" + memoryFs.serializeConfigJson(*_cfg)
+             + ",\"alarms\":" + memoryFs.serializeAlarmsJson(_alarms)
+             + ",\"wifi\":"   + memoryFs.serializeWifiJson(_wifiList, _wifiCount ? *_wifiCount : 0, true)
+             + "}";
+    httpServer.sendHeader("Content-Disposition", "attachment; filename=noby-backup.json");
+    httpServer.send(200, "application/json", j);
+  });
+
+  httpServer.on("/api/restore", HTTP_POST, [this]() {
+    touchActivity();
+    if (!httpServer.hasArg("plain")) { httpServer.send(400, "text/plain", "Bad body"); return; }
+    String body = httpServer.arg("plain");
+    memoryFs.applyConfigJson(body, *_cfg);
     memoryFs.saveConfig(*_cfg);
-
-    if (strcmp(oldSsid, _cfg->staSsid) != 0 || strcmp(oldPass, _cfg->staPass) != 0) {
-      reconnectSta();
+    if (body.indexOf("\"hour24\"") >= 0) {
+      memoryFs.applyAlarmsJson(body, _alarms);
+      memoryFs.saveAlarms(_alarms);
+      CommandMsg am{}; am.type = CMD_ALARM_SAVE; sendCmd(am);
     }
+    CommandMsg m{}; m.type = CMD_APPLY_CONFIG; sendCmd(m);
     httpServer.send(200, "application/json", "{\"ok\":true}");
   });
 
-  httpServer.on("/api/v1/macros", HTTP_GET, []() {
-    String names[MAX_MACRO_LIST];
-    int n = memoryFs.listMacros(names, MAX_MACRO_LIST);
-    String j = "{\"macros\":[";
-    for (int i = 0; i < n; i++) {
-      j += "\"" + MemoryFs::jsonEscape(names[i].c_str()) + "\"";
-      if (i + 1 < n) j += ",";
-    }
-    j += "]}";
-    httpServer.send(200, "application/json", j);
-  });
-
-  httpServer.on("/api/v1/macros", HTTP_POST, []() {
-    if (!httpServer.hasArg("plain")) { httpServer.send(400, "text/plain", "No body"); return; }
-    MacroDef def;
-    if (!memoryFs.parseMacroJson(httpServer.arg("plain"), def)) {
-      httpServer.send(400, "text/plain", "Invalid macro JSON");
-      return;
-    }
-    if (memoryFs.saveMacro(def)) {
-      String names[8]; int cnt = memoryFs.listMacros(names, 8);
-      oledUi.setMacroNames(names, cnt);
-      httpServer.send(200, "application/json", "{\"ok\":true}");
-    } else {
-      httpServer.send(500, "text/plain", "Save failed");
-    }
-  });
-
-  httpServer.on("/api/v1/macros", HTTP_DELETE, []() {
-    if (!httpServer.hasArg("name")) { httpServer.send(400, "text/plain", "Missing name"); return; }
-    memoryFs.deleteMacro(httpServer.arg("name").c_str());
-    String names[8]; int cnt = memoryFs.listMacros(names, 8);
-    oledUi.setMacroNames(names, cnt);
-    httpServer.send(200, "application/json", "{\"ok\":true}");
-  });
-
-  httpServer.on("/api/v1/ai/ask", HTTP_GET, []() {
-    String q = httpServer.hasArg("q") ? httpServer.arg("q") : "";
-    RobotSnapshot snap;
-    portENTER_CRITICAL(&gSnapMux); snap = gLatestSnap; portEXIT_CRITICAL(&gSnapMux);
-    bool ok = groqAi.enqueueChat(q.c_str(), snap);
-    httpServer.send(ok ? 200 : 400, "application/json", ok ? "{\"queued\":true}" : "{\"queued\":false}");
-  });
-
-  httpServer.on("/api/v1/ai/macro", HTTP_GET, []() {
-    String d = httpServer.hasArg("desc") ? httpServer.arg("desc") : "";
-    RobotSnapshot snap;
-    portENTER_CRITICAL(&gSnapMux); snap = gLatestSnap; portEXIT_CRITICAL(&gSnapMux);
-    bool ok = groqAi.enqueueMacroGen(d.c_str(), snap);
-    httpServer.send(ok ? 200 : 400, "application/json", ok ? "{\"queued\":true}" : "{\"queued\":false}");
-  });
-
-  httpServer.on("/api/v1/macro/run", HTTP_GET, [this]() {
-    CommandMsg m{}; m.type = CMD_RUN_MACRO;
-    if (httpServer.hasArg("name")) strlcpy(m.text, httpServer.arg("name").c_str(), sizeof(m.text));
-    m.i1 = httpServer.hasArg("loop") ? httpServer.arg("loop").toInt() : 0;
-    sendCmd(m);
-    httpServer.send(200, "text/plain", "OK");
-  });
-
-  httpServer.on("/api/v1/journal", HTTP_GET, []() {
-    httpServer.send(200, "text/plain", memoryFs.readJournalTail(4096));
-  });
-
-  httpServer.on("/api/v1/journal", HTTP_DELETE, []() {
-    memoryFs.clearJournal();
-    httpServer.send(200, "text/plain", "OK");
-  });
-
-  httpServer.on("/api/v1/export", HTTP_GET, [this]() {
-    RobotSnapshot snap;
-    portENTER_CRITICAL(&gSnapMux);
-    snap = gLatestSnap;
-    portEXIT_CRITICAL(&gSnapMux);
-    const BrainBlob& b = brain.getBlob();
-
-    String j = "{";
-    j += "\"fw\":\"NobyOS 2.0\",";
-    j += "\"status\":" + buildStatusJson(snap, false) + ",";
-    j += "\"weights\":[";
-    for (int a = 0; a < ACT_COUNT; a++) {
-      j += "[";
-      for (int c = 0; c < BRAIN_CTX_DIM; c++) {
-        j += String(b.weights[a][c], 4);
-        if (c + 1 < BRAIN_CTX_DIM) j += ",";
-      }
-      j += "]";
-      if (a + 1 < ACT_COUNT) j += ",";
-    }
-    j += "]}";
-    httpServer.sendHeader("Content-Disposition", "attachment; filename=noby-brain-export.json");
-    httpServer.send(200, "application/json", j);
-  });
-
-  // Web OTA Firmware Upload
-  httpServer.on("/api/v1/ota", HTTP_POST, []() {
+  httpServer.on("/api/ota", HTTP_POST, []() {
     bool ok = !Update.hasError();
     httpServer.send(ok ? 200 : 500, "text/plain", ok ? "OTA OK! Rebooting..." : "OTA Failed");
-    if (ok) { delay(350); ESP.restart(); }
+    if (ok) { delay(300); ESP.restart(); }
   }, [this]() {
+    touchActivity();
     HTTPUpload& up = httpServer.upload();
-    if (up.status == UPLOAD_FILE_START) {
-      CommandMsg stp{}; stp.type = CMD_STOP; sendCmd(stp);
-      Serial.printf("[OTA] Receiving %s...\n", up.filename.c_str());
-      if (!Update.begin(UPDATE_SIZE_UNKNOWN)) Update.printError(Serial);
-    } else if (up.status == UPLOAD_FILE_WRITE) {
-      if (Update.write(up.buf, up.currentSize) != up.currentSize) Update.printError(Serial);
-    } else if (up.status == UPLOAD_FILE_END) {
-      if (Update.end(true)) Serial.printf("[OTA] Complete (%u bytes)\n", up.totalSize);
-      else Update.printError(Serial);
-    }
+    if (up.status == UPLOAD_FILE_START) { CommandMsg stp{}; stp.type = CMD_STOP; sendCmd(stp); Update.begin(UPDATE_SIZE_UNKNOWN); }
+    else if (up.status == UPLOAD_FILE_WRITE) Update.write(up.buf, up.currentSize);
+    else if (up.status == UPLOAD_FILE_END) Update.end(true);
   });
 }
 
@@ -674,21 +620,52 @@ void NetCockpit::tick(unsigned long now, const RobotSnapshot& snap) {
   gLatestSnap = snap;
   portEXIT_CRITICAL(&gSnapMux);
 
-  dnsServer.processNextRequest();
+  if (_dnsStarted) dnsServer.processNextRequest();
   httpServer.handleClient();
-  pollWebSockets(now);
+  pollWebSockets();
 
   if (now - _lastTeleMs >= TELEMETRY_TICK_MS) {
     _lastTeleMs = now;
     broadcastTelemetry(snap);
   }
 
-  if (_staConnecting && now - _lastStaCheckMs >= 1000UL) {
+  if (now - _lastStaCheckMs >= 1000UL) {
     _lastStaCheckMs = now;
-    if (WiFi.status() == WL_CONNECTED) {
+    if (_staConnecting && WiFi.status() == WL_CONNECTED) {
       _staConnecting = false;
-      Serial.printf("[NET] STA Connected! IP: %s (http://%s.local)\n",
-                    WiFi.localIP().toString().c_str(), MDNS_HOSTNAME);
+      WiFi.setSleep(false);
+      netDiag.setPaused(false);
+      strlcpy(_curSsid, WiFi.SSID().c_str(), sizeof(_curSsid));
+      if (!_mdnsStarted && MDNS.begin(MDNS_HOSTNAME)) {
+        MDNS.addService("http", "tcp", 80);
+        MDNS.addService("ws", "tcp", WS_PORT);
+        _mdnsStarted = true;
+      }
+      Serial.printf("[NET] Connected '%s' IP=%s RSSI=%d (http://%s.local)\n",
+                    _curSsid, WiFi.localIP().toString().c_str(), WiFi.RSSI(), MDNS_HOSTNAME);
+      if (!_ntpSyncedThisConn) {
+        _ntpSyncedThisConn = true;
+        CommandMsg m{}; m.type = CMD_SYNC_NTP; sendCmd(m);
+        CommandMsg p{}; p.type = CMD_PING_NOW; sendCmd(p);
+        CommandMsg sp{}; sp.type = CMD_SPEEDTEST_WAN; sendCmd(sp);
+      }
+    } else if (_staConnecting && (now - _staAttemptStartMs > 10000UL) && !_apMode) {
+      // Automatically try next saved Wi-Fi profile!
+      _candIdx++;
+      if (_candIdx < _candCount) {
+        startCandidate(_candIdx);
+      } else {
+        Serial.println("[NET] All saved Wi-Fi failed — opening Setup AP fallback");
+        enterSetupApMode();
+      }
+    } else if (!_staConnecting && !_apMode && WiFi.status() != WL_CONNECTED
+               && _wifiList && _wifiCount && memoryFs.hasSavedWifi(_wifiList, *_wifiCount)) {
+      static unsigned long lastReconnMs = 0;
+      if (now - lastReconnMs >= 15000UL) {
+        lastReconnMs = now;
+        Serial.println("[NET] STA lost — retrying strongest saved Wi-Fi...");
+        connectBestSavedWifi();
+      }
     }
   }
 }

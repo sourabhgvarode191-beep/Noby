@@ -1,119 +1,75 @@
 #include "oled_ui.h"
+#include "rtc_clock.h"
 #include <Wire.h>
 #include <math.h>
 #include <string.h>
 
 OledUi oledUi;
 
-static portMUX_TYPE gOledMacroMux = portMUX_INITIALIZER_UNLOCKED;
-static const uint8_t MENU_ITEM_COUNT = 8;
+static const char* const MENU_LABELS[MA_COUNT - 1] = {
+  "Clock",
+  "Cat Eyes",
+  "Stopwatch",
+  "Reset SW",
+  "Countdown",
+  "Reset Timer",
+  "Network",
+  "Alarms",
+  "Speed Test",
+  "Roam On/Off",
+  "BT On/Off",
+  "Sleep Now",
+  "Setup AP"
+};
 
 bool OledUi::begin(const RobotConfig* cfg) {
   _cfg = cfg;
   Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
   Wire.setClock(I2C_FAST_CLOCK_HZ);
-
   _ok = _disp.begin(SSD1306_SWITCHCAPVCC, OLED_I2C_ADDR);
   if (!_ok) {
-    Serial.println("[OLED] SSD1306 init failed at 0x3C!");
+    Serial.println("[OLED] SSD1306 not found at 0x3C");
     return false;
   }
-  _disp.cp437(true);
-  _disp.setTextWrap(false);
-  setContrast(0xCF);
-  _curRig = targetRigForExpr(FACE_AWAKE);
-  _nextAutoBlink = millis() + 2500;
-  _nextWander    = millis() + 1800;
-  _fpsWindowMs   = millis();
-  Serial.println("[OLED] SSD1306 OK @ 400kHz I2C");
+  _off = false;
+  _dimmed = false;
+  _disp.ssd1306_command(SSD1306_DISPLAYON);
+  applyContrast(_cfg ? _cfg->oledContrast : DEFAULT_OLED_CONTRAST);
+  _disp.clearDisplay();
+  _disp.display();
+  _nextBlink = millis() + 2500;
+  _nextWander = millis() + 1800;
+  _fpsWinMs = millis();
   return true;
 }
 
-void OledUi::setContrast(uint8_t val) {
-  if (!_ok) return;
+void OledUi::applyContrast(uint8_t val) {
+  if (!_ok || val == _appliedContrast) return;
+  _appliedContrast = val;
   _disp.ssd1306_command(SSD1306_SETCONTRAST);
   _disp.ssd1306_command(val);
 }
 
-void OledUi::wake() {
-  if (!_ok) return;
-  if (_displayOff) {
-    _disp.ssd1306_command(SSD1306_DISPLAYON);
-    _displayOff = false;
-  }
-  if (_dimmed) {
-    setContrast(0xCF);
-    _dimmed = false;
-  }
-}
-
 void OledUi::setDimmed(bool dim) {
-  if (!_ok || _displayOff || _dimmed == dim) return;
+  if (_dimmed == dim || !_ok) return;
   _dimmed = dim;
-  setContrast(dim ? 0x05 : 0xCF);
+  if (dim) applyContrast(18);
+  else     applyContrast(_cfg ? _cfg->oledContrast : DEFAULT_OLED_CONTRAST);
 }
 
-void OledUi::setDisplayOff(bool off) {
-  if (!_ok || _displayOff == off) return;
-  _displayOff = off;
-  _disp.ssd1306_command(off ? SSD1306_DISPLAYOFF : SSD1306_DISPLAYON);
-  if (!off) {
-    _dimmed = false;
-    setContrast(0xCF);
-  }
-}
-
-void OledUi::showBootScreen(const char* line1, const char* line2) {
+void OledUi::powerOffForSleep() {
   if (!_ok) return;
-  wake();
+  _off = true;
   _disp.clearDisplay();
-  _disp.drawRoundRect(0, 0, 128, 64, 5, WHITE);
-  _disp.setTextColor(WHITE);
-  _disp.setTextSize(2);
-  _disp.setCursor(14, 8);
-  _disp.print("NOBY v2");
-  _disp.drawLine(8, 28, 120, 28, WHITE);
-  _disp.setTextSize(1);
-  _disp.setCursor(8, 35);
-  _disp.print(line1 ? line1 : "");
-  _disp.setCursor(8, 47);
-  _disp.print(line2 ? line2 : "");
   _disp.display();
-}
-
-void OledUi::setFace(FaceExpr expr, uint16_t holdMs) {
-  _ovrExpr  = expr;
-  _ovrUntil = millis() + holdMs;
-}
-
-void OledUi::triggerBlink(uint16_t ms) {
-  _blinkUntil = millis() + ms;
-}
-
-void OledUi::setGazeTarget(float gx, float gy, uint16_t holdMs) {
-  _gazeTgtX = clampF(gx, -1.0f, 1.0f);
-  _gazeTgtY = clampF(gy, -1.0f, 1.0f);
-  if (holdMs > 0) _gazeHoldUntil = millis() + holdMs;
-}
-
-void OledUi::say(const char* text, uint16_t durMs, FaceExpr withExpr) {
-  if (!text || !text[0]) return;
-  strlcpy(_textBuf, text, sizeof(_textBuf));
-  _textActive = true;
-  _textUntil  = millis() + max((uint16_t)700, durMs);
-  if (withExpr < FACE_COUNT) {
-    setFace(withExpr, durMs);
-  }
-}
-
-void OledUi::clearText() {
-  _textActive = false;
-  _textBuf[0] = '\0';
+  _disp.ssd1306_command(SSD1306_DISPLAYOFF);
 }
 
 void OledUi::setPage(OledPage p) {
-  _page = (p < PAGE_COUNT) ? p : PAGE_FACE;
-  _menuActive = (_page == PAGE_MENU);
+  if (p < PAGE_COUNT) {
+    _page = p;
+    if (p != PAGE_MENU) _menuActive = false;
+  }
 }
 
 void OledUi::enterMenu() {
@@ -126,531 +82,591 @@ void OledUi::exitMenu() {
   _page = PAGE_FACE;
 }
 
-void OledUi::setMacroNames(const String names[], int count) {
-  portENTER_CRITICAL(&gOledMacroMux);
-  _macroCount = (uint8_t)clampI(count, 0, 8);
-  for (uint8_t i = 0; i < _macroCount; i++) {
-    strlcpy(_macroNames[i], names[i].c_str(), sizeof(_macroNames[i]));
-  }
-  if (_macroPickIdx >= _macroCount) _macroPickIdx = 0;
-  portEXIT_CRITICAL(&gOledMacroMux);
+void OledUi::moveMenu(int delta) {
+  const int count = MA_COUNT - 1;
+  int next = ((int)_menuCursor + delta) % count;
+  if (next < 0) next += count;
+  _menuCursor = (uint8_t)next;
 }
 
-bool OledUi::handleTouchForUi(const TouchGesture& g, MenuActionId& outAction, char* outArg, size_t argLen) {
-  outAction = MA_NONE;
-  if (outArg && argLen) outArg[0] = '\0';
-
-  // Triple-tap plate 3 (D4) or hug chord toggles On-Robot Menu / Pages
-  if (g.type == TG_TRIPLE_TAP && g.plate == 3) {
-    if (_menuActive || _page != PAGE_FACE) exitMenu();
-    else enterMenu();
-    return true;
-  }
-
-  if (!_menuActive && _page == PAGE_FACE) {
-    return false; // Normal companion/game touch handling
-  }
-
-  // On-robot navigation when viewing Menu or Info Pages (Net / Brain / IO):
-  // Plate 1 (D33) = Up / Prev, Plate 2 (D32) = Down / Next, Plate 0 (D15) = Select, Plate 3 (D4) = Back/Exit
-  if (g.type == TG_TAP || g.type == TG_DOUBLE_TAP) {
-    if (_page != PAGE_MENU) {
-      if (g.plate == 1) _page = (OledPage)((_page + PAGE_COUNT - 1) % PAGE_COUNT);
-      else if (g.plate == 2) _page = (OledPage)((_page + 1) % PAGE_COUNT);
-      else if (g.plate == 0) enterMenu();
-      else if (g.plate == 3) exitMenu();
-      _menuActive = (_page == PAGE_MENU);
-      return true;
-    }
-
-    // In PAGE_MENU
-    if (g.plate == 1) {
-      _menuCursor = (_menuCursor + MENU_ITEM_COUNT - 1) % MENU_ITEM_COUNT;
-      return true;
-    }
-    if (g.plate == 2) {
-      _menuCursor = (_menuCursor + 1) % MENU_ITEM_COUNT;
-      return true;
-    }
-    if (g.plate == 3) {
-      exitMenu();
-      return true;
-    }
-    if (g.plate == 0) {
-      switch (_menuCursor) {
-        case 0: outAction = MA_NEXT_MODE; break;
-        case 1: _page = PAGE_NET;   _menuActive = false; break;
-        case 2: _page = PAGE_BRAIN; _menuActive = false; break;
-        case 3: _page = PAGE_IO;    _menuActive = false; break;
-        case 4:
-          portENTER_CRITICAL(&gOledMacroMux);
-          if (_macroCount > 0) {
-            outAction = MA_RUN_MACRO;
-            if (outArg) strlcpy(outArg, _macroNames[_macroPickIdx], argLen);
-            _macroPickIdx = (_macroPickIdx + 1) % _macroCount;
-          }
-          portEXIT_CRITICAL(&gOledMacroMux);
-          if (outAction == MA_RUN_MACRO) exitMenu();
-          break;
-        case 5: outAction = MA_TOGGLE_HUD; break;
-        case 6: outAction = MA_TOGGLE_SOUND; break;
-        case 7: outAction = MA_CALIBRATE_TOUCH; exitMenu(); break;
-      }
-      return true;
-    }
-  }
-  return true; // swallow presses while inside UI menu
+MenuActionId OledUi::selectMenu() {
+  return (MenuActionId)(_menuCursor + 1);
 }
 
-OledUi::EyeRig OledUi::targetRigForExpr(FaceExpr e) const {
-  EyeRig r = { 40, 28, 11, 0, 0, 0, 7, _gazeX, _gazeY };
-  switch (e) {
-    case FACE_BLINK:      r.h = 4;  r.r = 2; r.pupilR = 0; break;
-    case FACE_SLEEPY:     r.h = 13; r.r = 5; r.lidTop = 4; r.pupilR = 4; break;
-    case FACE_DREAMING:   r.h = 5;  r.r = 2; r.pupilR = 0; break;
-    case FACE_ANGRY:      r.h = 22; r.r = 7; r.slant = 8;  r.pupilR = 6; break;
-    case FACE_ALERT:      r.h = 26; r.r = 7; r.slant = 7;  r.pupilR = 5; break;
-    case FACE_SAD:        r.h = 24; r.r = 9; r.slant = -7; r.pupilR = 6; break;
-    case FACE_SURPRISED:  r.w = 40; r.h = 34; r.r = 17; r.pupilR = 4; break;
-    case FACE_SCARED:     r.w = 38; r.h = 34; r.r = 17; r.pupilR = 3; break;
-    case FACE_EXCITED:    r.w = 42; r.h = 32; r.r = 15; r.pupilR = 8; break;
-    case FACE_CUTE:       r.w = 40; r.h = 30; r.r = 15; r.pupilR = 9; break;
-    case FACE_SUSPICIOUS: r.h = 15; r.r = 6; r.lidTop = 3; r.pupilR = 5; break;
-    case FACE_POUT:       r.h = 20; r.r = 8; r.lidTop = 2; r.pupilR = 6; break;
-    case FACE_AWAKE:      r.w = 40; r.h = 32; r.r = 15; r.pupilR = 7; break;
-    default: break;
-  }
-  return r;
+void OledUi::setFace(FaceExpr expr, uint16_t holdMs) {
+  _ovrFace = expr;
+  _ovrUntil = millis() + holdMs;
 }
 
-FaceExpr OledUi::resolveExpr(unsigned long now, const RobotSnapshot& snap) {
-  if (snap.sleeping) {
-    return snap.dreaming ? FACE_DREAMING : FACE_SLEEPY;
-  }
-  if (now < _blinkUntil) return FACE_BLINK;
-  if (now < _ovrUntil)   return _ovrExpr;
-
-  if (now >= _nextAutoBlink) {
-    _nextAutoBlink = now + 3000UL + random(0, 2600);
-    _blinkUntil = now + 130;
-    return FACE_BLINK;
-  }
-
-  switch (snap.mood) {
-    case MOOD_EUPHORIC:  return FACE_EXCITED;
-    case MOOD_HAPPY:     return FACE_HAPPY;
-    case MOOD_PLAYFUL:   return FACE_CUTE;
-    case MOOD_CURIOUS:   return FACE_AWAKE;
-    case MOOD_CONTENT:   return FACE_HAPPY;
-    case MOOD_BORED:     return FACE_POUT;
-    case MOOD_LONELY:    return FACE_SAD;
-    case MOOD_ANXIOUS:   return FACE_SUSPICIOUS;
-    case MOOD_JEALOUS:   return FACE_POUT;
-    case MOOD_ANGRY:     return FACE_ANGRY;
-    case MOOD_SCARED:    return FACE_SCARED;
-    case MOOD_SAD:       return FACE_SAD;
-    case MOOD_SLEEPY:    return FACE_SLEEPY;
-    case MOOD_DREAMING:  return FACE_DREAMING;
-    case MOOD_SURPRISED: return FACE_SURPRISED;
-    default:             return FACE_NEUTRAL;
-  }
+void OledUi::setGaze(float gx, float gy, uint16_t holdMs) {
+  _gazeTgtX = clampF(gx, -8.0f, 8.0f);
+  _gazeTgtY = clampF(gy, -5.0f, 5.0f);
+  _gazeHoldUntil = millis() + holdMs;
 }
 
-void OledUi::drawBar(int x, int y, int w, int h, int pct) {
-  pct = clampI(pct, 0, 100);
-  _disp.drawRect(x, y, w, h, WHITE);
-  int fw = ((w - 2) * pct) / 100;
-  if (fw > 0) _disp.fillRect(x + 1, y + 1, fw, h - 2, WHITE);
+void OledUi::showToast(const char* msg, uint16_t durMs) {
+  if (!msg || !msg[0]) return;
+  strlcpy(_toastText, msg, sizeof(_toastText));
+  _toastActive = true;
+  _toastUntil = millis() + durMs;
 }
 
-void OledUi::drawTopHud(const RobotSnapshot& snap, const NetSummary& net) {
-  _disp.setTextColor(WHITE);
-  _disp.setTextSize(1);
-  _disp.setCursor(1, 0);
-  _disp.print(modeToShort(snap.mode));
-  _disp.print(" ");
-  // Truncate mood nicely to 8 chars max
-  char mbuf[10];
-  strlcpy(mbuf, moodToName(snap.mood), sizeof(mbuf));
-  _disp.print(mbuf);
-
-  // Right side: Net + Energy battery
-  _disp.setCursor(82, 0);
-  if (net.wsClients > 0) _disp.printf("W%u", net.wsClients);
-  else if (net.staConnected) _disp.print("ST");
-  else _disp.print("AP");
-
-  // Mini battery/energy icon (16x7)
-  int ex = 104;
-  _disp.drawRect(ex, 1, 20, 6, WHITE);
-  _disp.fillRect(ex + 20, 2, 2, 4, WHITE);
-  int fill = clampI((int)(snap.energy * 18.0f), 0, 18);
-  if (fill > 0) _disp.fillRect(ex + 1, 2, fill, 4, WHITE);
-
-  _disp.drawLine(0, 9, 127, 9, WHITE);
+uint8_t OledUi::getWakeSplashPct(unsigned long now) const {
+  if ((long)(_wakeSplashUntil - now) <= 0) return 0;
+  unsigned long rem = _wakeSplashUntil - now;
+  if (rem > WAKE_CLOCK_SPLASH_MS) rem = WAKE_CLOCK_SPLASH_MS;
+  return (uint8_t)((rem * 100UL) / WAKE_CLOCK_SPLASH_MS);
 }
 
-void OledUi::drawSpeechBar(const char* text) {
-  _disp.fillRoundRect(1, 49, 126, 15, 3, BLACK);
-  _disp.drawRoundRect(1, 49, 126, 15, 3, WHITE);
-  _disp.setTextColor(WHITE);
-  _disp.setTextSize(1);
-
-  char line[21];
-  strlcpy(line, text, sizeof(line));
-  int len = strlen(line);
-  int x = (128 - len * 6) / 2;
-  if (x < 4) x = 4;
-  _disp.setCursor(x, 53);
-  _disp.print(line);
-}
-
-void OledUi::drawMultiLineNote(FaceExpr expr, const char* text) {
-  _disp.drawRoundRect(2, 12, 124, 50, 4, WHITE);
-  _disp.setTextColor(WHITE);
-  _disp.setTextSize(1);
-  _disp.setCursor(7, 15);
-  _disp.print(faceToName(expr));
-  _disp.drawLine(5, 24, 122, 24, WHITE);
-
-  // Word-wrap up to 4 lines of 19 chars
-  int y = 27;
-  const char* p = text;
-  for (int row = 0; row < 4 && *p; row++) {
-    char buf[20];
-    int n = 0;
-    int lastSp = -1;
-    while (p[n] && n < 19) {
-      if (p[n] == '\n') { lastSp = n; break; }
-      if (p[n] == ' ') lastSp = n;
-      buf[n] = p[n];
-      n++;
-    }
-    if (p[n] && p[n] != '\n' && lastSp > 6) {
-      n = lastSp;
-    }
-    memcpy(buf, p, n);
-    buf[n] = '\0';
-    _disp.setCursor(7, y);
-    _disp.print(buf);
-    y += 9;
-    p += n;
-    while (*p == ' ' || *p == '\n') p++;
-  }
-}
-
-void OledUi::drawFaceView(FaceExpr expr, const RobotSnapshot& snap, bool compactForSpeech) {
-  bool hud = _cfg && _cfg->hudEnabled;
-  int topY = hud ? 11 : 2;
-  int botY = compactForSpeech ? 48 : 62;
-  int cy   = (topY + botY) / 2;
-  float vScale = (float)(botY - topY) / 56.0f;
-  vScale = clampF(vScale, 0.58f, 1.0f);
-
-  float breath = sinf(_breathPhase) * 1.4f;
-  float wobX   = sinf((float)millis() * 0.004f) * 1.2f;
-  int shakeX   = (expr == FACE_SCARED || expr == FACE_ANGRY || expr == FACE_ALERT)
-                   ? (int)(sinf((float)millis() * 0.04f) * (expr == FACE_SCARED ? 3.0f : 1.5f))
-                   : 0;
-
-  int ew = (int)_curRig.w;
-  int eh = max(3, (int)(_curRig.h * vScale + breath * 0.6f));
-  int er = min((int)_curRig.r, min(ew, eh) / 2);
-
-  int lx = 33 + (int)wobX + shakeX - ew / 2;
-  int rx = 95 + (int)wobX + shakeX - ew / 2;
-  int ey = cy - eh / 2 + (int)(breath * 0.4f);
-
-  // Special full custom eyes (Happy arcs / Love hearts / Cool shades / Wink)
-  if (expr == FACE_HAPPY) {
-    int arcH = max(6, (int)(12 * vScale));
-    for (int t = 0; t < 3; t++) {
-      for (int i = 0; i < 26; i++) {
-        float a = (float)i / 25.0f * 3.1416f;
-        int dy = (int)(sinf(a) * arcH);
-        _disp.drawPixel(20 + (int)wobX + i, cy + 4 - dy + t, WHITE);
-        _disp.drawPixel(82 + (int)wobX + i, cy + 4 - dy + t, WHITE);
-      }
-    }
-    _disp.fillCircle(17 + (int)wobX, cy + 9, 3, WHITE);
-    _disp.fillCircle(111 + (int)wobX, cy + 9, 3, WHITE);
+void OledUi::drawSignalBars(int x, int y, bool connected, int8_t rssi) {
+  if (!connected) {
+    _disp.drawLine(x, y + 6, x + 6, y, SSD1306_WHITE);
+    _disp.drawLine(x, y, x + 6, y + 6, SSD1306_WHITE);
     return;
   }
-
-  if (expr == FACE_LOVE) {
-    int pulse = (int)(sinf((float)millis() * 0.006f) * 2.0f);
-    auto heart = [&](int hx, int hy) {
-      int rad = max(5, (int)(7 * vScale) + pulse / 2);
-      _disp.fillCircle(hx - rad + 2, hy - 2, rad, WHITE);
-      _disp.fillCircle(hx + rad - 2, hy - 2, rad, WHITE);
-      _disp.fillTriangle(hx - rad * 2 + 2, hy, hx + rad * 2 - 2, hy, hx, hy + rad * 2 + 1, WHITE);
-    };
-    heart(33 + (int)wobX, cy);
-    heart(95 + (int)wobX, cy);
-    return;
+  int bars = (rssi > -58) ? 4 : (rssi > -68) ? 3 : (rssi > -78) ? 2 : 1;
+  for (int i = 0; i < 4; i++) {
+    int bh = 2 + i * 2;
+    if (i < bars) _disp.fillRect(x + i * 3, y + (8 - bh), 2, bh, SSD1306_WHITE);
+    else          _disp.drawRect(x + i * 3, y + (8 - bh), 2, bh, SSD1306_WHITE);
   }
+}
 
-  if (expr == FACE_COOL) {
-    int shH = max(14, (int)(22 * vScale));
-    int sy  = cy - shH / 2;
-    _disp.fillRoundRect(10 + (int)wobX, sy, 48, shH, 6, WHITE);
-    _disp.fillRoundRect(70 + (int)wobX, sy, 48, shH, 6, WHITE);
-    _disp.fillRect(56 + (int)wobX, sy + 5, 16, 4, WHITE);
-    _disp.drawLine(18 + (int)wobX, sy + 4, 28 + (int)wobX, sy + shH - 4, BLACK);
-    _disp.drawLine(78 + (int)wobX, sy + 4, 88 + (int)wobX, sy + shH - 4, BLACK);
-    return;
-  }
+void OledUi::drawBellIcon(int x, int y) {
+  _disp.drawPixel(x + 3, y, SSD1306_WHITE);
+  _disp.fillRect(x + 1, y + 1, 5, 4, SSD1306_WHITE);
+  _disp.drawFastHLine(x, y + 5, 7, SSD1306_WHITE);
+  _disp.drawPixel(x + 3, y + 6, SSD1306_WHITE);
+}
 
-  // Left eye
-  _disp.fillRoundRect(lx, ey, ew, eh, er, WHITE);
+void OledUi::drawClockPage(unsigned long now, const ClockSnapshot& clk, const NetSummary& net) {
+  char dateBuf[16];
+  RtcClock::formatDateShort(clk, dateBuf, sizeof(dateBuf));
 
-  // Right eye (or wink arc)
-  if (expr == FACE_WINK) {
-    int arcH = max(5, (int)(10 * vScale));
-    for (int t = 0; t < 3; t++) {
-      for (int i = 0; i < 24; i++) {
-        float a = (float)i / 23.0f * 3.1416f;
-        _disp.drawPixel(83 + (int)wobX + i, cy + 4 - (int)(sinf(a) * arcH) + t, WHITE);
-      }
-    }
+  // Header band (y=0..9)
+  _disp.setTextSize(1);
+  _disp.setTextColor(SSD1306_WHITE);
+  _disp.setCursor(2, 1);
+  _disp.print(dateBuf);
+
+  // Sync badge + Alarm bell + Wi-Fi bars on right
+  if (clk.hasNextAlarm) drawBellIcon(92, 1);
+  _disp.setCursor(103, 1);
+  _disp.print(clk.ntpSynced ? "N" : "R");
+  drawSignalBars(113, 1, net.staConnected, net.rssi);
+
+  // Subtle hairline
+  _disp.drawFastHLine(2, 12, 124, SSD1306_WHITE);
+
+  // Hero 12-hour clock (y=20..44) — ZERO overlap
+  bool colonOn = ((now / 500UL) % 2) == 0;
+  char hm[8];
+  snprintf(hm, sizeof(hm), "%2d%c%02d", clk.hour12, colonOn ? ':' : ' ', clk.minute);
+
+  _disp.setTextSize(3);
+  _disp.setCursor(4, 20);
+  _disp.print(hm);
+
+  // Right stack: :SS over [AM]/[PM] pill
+  _disp.setTextSize(1);
+  _disp.setCursor(101, 20);
+  _disp.printf(":%02d", clk.second);
+
+  _disp.drawRoundRect(98, 33, 26, 11, 2, SSD1306_WHITE);
+  _disp.setCursor(105, 35);
+  _disp.print(clk.isPm ? "PM" : "AM");
+
+  // Wake splash progress bar OR clean footer line (y=49..62)
+  uint8_t splashPct = getWakeSplashPct(now);
+  if (splashPct > 0) {
+    _disp.drawRoundRect(8, 52, 112, 6, 2, SSD1306_WHITE);
+    int fw = (108 * splashPct) / 100;
+    if (fw > 0) _disp.fillRect(10, 54, fw, 2, SSD1306_WHITE);
   } else {
-    _disp.fillRoundRect(rx, ey, ew, eh, er, WHITE);
-  }
-
-  // Pupils when eyes open
-  int pr = (int)(_curRig.pupilR * vScale);
-  if (eh >= 10 && pr >= 2) {
-    int pox = (int)(_curRig.lookX * 6.0f);
-    int poy = (int)(_curRig.lookY * 4.0f * vScale);
-    auto pupil = [&](int px, int py) {
-      _disp.fillCircle(px, py, pr, BLACK);
-      _disp.fillCircle(px - pr / 3, py - pr / 3, max(1, pr / 3), WHITE);
-    };
-    pupil(33 + (int)wobX + shakeX + pox, cy + poy);
-    if (expr != FACE_WINK) {
-      pupil(95 + (int)wobX + shakeX + pox, cy + poy);
-    }
-  }
-
-  // Eyelid slant cutouts (angry / sad)
-  int sl = (int)(_curRig.slant * vScale);
-  if (sl > 1) {
-    _disp.fillTriangle(lx - 1, ey - 1, lx + ew + 1, ey - 1, lx + ew + 1, ey + sl, BLACK);
-    _disp.fillTriangle(rx - 1, ey - 1, rx + ew + 1, ey - 1, rx - 1, ey + sl, BLACK);
-  } else if (sl < -1) {
-    int s = -sl;
-    _disp.fillTriangle(lx - 1, ey - 1, lx + ew + 1, ey - 1, lx - 1, ey + s, BLACK);
-    _disp.fillTriangle(rx - 1, ey - 1, rx + ew + 1, ey - 1, rx + ew + 1, ey + s, BLACK);
-  }
-
-  // Overlays (Zzz, Dream, Tears, Mouths, Alert!)
-  if (expr == FACE_SLEEPY) {
-    int zy = topY + 2 + (int)(sinf((float)millis() * 0.004f) * 3.0f);
-    _disp.setTextColor(WHITE);
-    _disp.setTextSize(1);
-    _disp.setCursor(112, zy);
-    _disp.print("zZ");
-  } else if (expr == FACE_DREAMING) {
-    int bb = (int)(sinf((float)millis() * 0.004f) * 3.0f);
-    _disp.drawCircle(112, topY + 7 + bb, 4, WHITE);
-    _disp.drawCircle(104, topY + 13 + bb / 2, 2, WHITE);
-  } else if (expr == FACE_SAD) {
-    int ty = ey + eh + 2 + ((millis() / 120) % 4);
-    if (ty < botY - 2) _disp.fillCircle(42 + (int)wobX, ty, 2, WHITE);
-  } else if (expr == FACE_SURPRISED && !compactForSpeech) {
-    _disp.fillCircle(64, botY - 6, 4, WHITE);
-    _disp.fillCircle(64, botY - 6, 2, BLACK);
-  } else if (expr == FACE_POUT && !compactForSpeech) {
-    _disp.fillRoundRect(56, botY - 7, 16, 3, 1, WHITE);
-  } else if (expr == FACE_ALERT) {
-    _disp.setTextColor(WHITE);
-    _disp.setTextSize(2);
-    _disp.setCursor(59, topY + 2);
-    _disp.print("!");
-  }
-}
-
-void OledUi::drawNetPage(const RobotSnapshot& snap, const NetSummary& net) {
-  _disp.setTextColor(WHITE);
-  _disp.setTextSize(1);
-  _disp.setCursor(0, 0);
-  _disp.printf("NET & SYS  [%s]", modeToShort(snap.mode));
-  _disp.drawLine(0, 9, 127, 9, WHITE);
-
-  _disp.setCursor(0, 12);
-  _disp.printf("AP : %s", _cfg ? _cfg->apSsid : "Noby");
-  _disp.setCursor(0, 21);
-  _disp.printf("IP : %s", net.apIp[0] ? net.apIp : "192.168.4.1");
-  _disp.setCursor(0, 30);
-  if (net.staConnected) _disp.printf("STA: %s", net.staIp);
-  else _disp.print("STA: (not joined)");
-  _disp.setCursor(0, 39);
-  _disp.printf("AI : %s", net.groqBusy ? "Thinking..." : (net.groqReady ? net.groqStatus : "Offline (no STA)"));
-  _disp.setCursor(0, 48);
-  _disp.printf("WS:%u Heap:%uK %uFPS", net.wsClients, (unsigned)(snap.freeHeap / 1024), snap.oledFps);
-  _disp.setCursor(0, 56);
-  _disp.print("T1/2:Page T0:Menu T3:X");
-}
-
-void OledUi::drawBrainPage(const RobotSnapshot& snap) {
-  _disp.setTextColor(WHITE);
-  _disp.setTextSize(1);
-  _disp.setCursor(0, 0);
-  _disp.printf("MIND: %s", moodToName(snap.mood));
-  _disp.drawLine(0, 9, 127, 9, WHITE);
-
-  struct Row { const char* lbl; float val; };
-  Row rows[4] = {
-    { "HAP", snap.happiness },
-    { "CUR", snap.curiosity },
-    { "ENG", snap.energy },
-    { "AFF", snap.affection }
-  };
-  Row rows2[4] = {
-    { "ANG", snap.anger },
-    { "FER", snap.fear },
-    { "BOR", snap.boredom },
-    { "LON", snap.loneliness }
-  };
-
-  for (int i = 0; i < 4; i++) {
-    int y = 12 + i * 9;
-    _disp.setCursor(0, y);
-    _disp.print(rows[i].lbl);
-    drawBar(20, y + 1, 40, 6, (int)(rows[i].val * 100));
-
-    _disp.setCursor(65, y);
-    _disp.print(rows2[i].lbl);
-    drawBar(85, y + 1, 40, 6, (int)(rows2[i].val * 100));
-  }
-
-  _disp.setCursor(0, 48);
-  _disp.printf("Step:%lu  Int:%lu", (unsigned long)snap.trainSteps, (unsigned long)snap.lifetimeInteractions);
-  _disp.setCursor(0, 56);
-  _disp.printf("Act:%s  Hi:%u",
-               snap.lastAction >= 0 ? actionToName((AutoActionId)snap.lastAction) : "-",
-               snap.gameHighScore);
-}
-
-void OledUi::drawIoPage(const RobotSnapshot& snap) {
-  _disp.setTextColor(WHITE);
-  _disp.setTextSize(1);
-  _disp.setCursor(0, 0);
-  _disp.printf("I/O  IMU:%s", snap.imuPresent ? "OK" : "NO");
-  _disp.drawLine(0, 9, 127, 9, WHITE);
-
-  static const uint8_t pins[4] = { 15, 33, 32, 4 };
-  for (int i = 0; i < 4; i++) {
-    int y = 12 + i * 9;
-    _disp.setCursor(0, y);
-    _disp.printf("T%d(%2u)%c%4u", i, pins[i], snap.touchActive[i] ? '*' : ':', snap.touchRaw[i]);
-    drawBar(78, y + 1, 48, 6, snap.touchIntensity[i]);
-  }
-
-  _disp.setCursor(0, 48);
-  _disp.printf("A:%+4d/%3u B:%+4d/%3u", snap.leftCmd, snap.leftPwm, snap.rightCmd, snap.rightPwm);
-  _disp.setCursor(0, 56);
-  _disp.printf("D2:%3u D12:%3u Bz:%s", snap.ledD2Duty, snap.ledD12Duty,
-               (_cfg && _cfg->buzzerEnabled) ? "ON" : "OFF");
-}
-
-void OledUi::drawMenuPage(const RobotSnapshot& snap) {
-  _disp.setTextColor(WHITE);
-  _disp.setTextSize(1);
-  _disp.setCursor(0, 0);
-  _disp.print("MENU [T1/2:Mv T0:Go]");
-  _disp.drawLine(0, 9, 127, 9, WHITE);
-
-  char labels[MENU_ITEM_COUNT][22];
-  snprintf(labels[0], 22, "Mode: %s", modeToName(snap.mode));
-  snprintf(labels[1], 22, "View: Network & Sys");
-  snprintf(labels[2], 22, "View: Mind & RL");
-  snprintf(labels[3], 22, "View: Touch & Motor");
-  char macLbl[24] = "(none)";
-  portENTER_CRITICAL(&gOledMacroMux);
-  if (_macroCount > 0) strlcpy(macLbl, _macroNames[_macroPickIdx], sizeof(macLbl));
-  portEXIT_CRITICAL(&gOledMacroMux);
-  snprintf(labels[4], 22, "Run: %.16s", macLbl);
-  snprintf(labels[5], 22, "OLED HUD: %s", (_cfg && _cfg->hudEnabled) ? "ON" : "OFF");
-  snprintf(labels[6], 22, "Sound: %s", (_cfg && _cfg->buzzerEnabled) ? "ON" : "OFF");
-  snprintf(labels[7], 22, "Calibrate Touch");
-
-  // Show 5 visible lines around cursor
-  int start = clampI((int)_menuCursor - 2, 0, MENU_ITEM_COUNT - 5);
-  for (int row = 0; row < 5; row++) {
-    int idx = start + row;
-    int y = 12 + row * 10;
-    if (idx == _menuCursor) {
-      _disp.fillRect(0, y - 1, 128, 9, WHITE);
-      _disp.setTextColor(BLACK);
+    _disp.drawFastHLine(2, 49, 124, SSD1306_WHITE);
+    _disp.setCursor(2, 54);
+    if (clk.hasNextAlarm) {
+      _disp.printf("AL %d:%02d%s", clk.nextAlarmH12, clk.nextAlarmMin, clk.nextAlarmPm ? "P" : "A");
+    } else if (net.staConnected) {
+      _disp.print(net.staIp);
+    } else if (net.apMode) {
+      _disp.print("SETUP AP");
     } else {
-      _disp.setTextColor(WHITE);
+      _disp.print("NO WIFI");
     }
-    _disp.setCursor(3, y);
-    _disp.print(labels[idx]);
+    if (clk.swRunning) {
+      _disp.setCursor(98, 54);
+      _disp.print("SW*");
+    } else if (clk.cdRunning) {
+      _disp.setCursor(98, 54);
+      _disp.print("CD*");
+    }
   }
-  _disp.setTextColor(WHITE);
 }
 
-void OledUi::tick35ms(unsigned long now, const RobotSnapshot& snap, const NetSummary& net) {
-  if (!_ok || _displayOff) return;
+void OledUi::drawFacePage(unsigned long now, const RobotSnapshot& snap) {
+  FaceExpr f = _dimmed ? FACE_SLEEPY : _baseFace;
+  if (!_dimmed && (long)(_ovrUntil - now) > 0) f = _ovrFace;
 
-  _breathPhase += 0.08f;
-
-  // Eye wander when gaze not held
-  if (now >= _gazeHoldUntil && now >= _nextWander) {
-    _gazeTgtX = (float)random(-100, 101) / 100.0f;
-    _gazeTgtY = (float)random(-70,  71)  / 100.0f;
-    _nextWander = now + 1600UL + random(0, 2600);
+  // Auto blink
+  if (now >= _nextBlink && f == FACE_NEUTRAL) {
+    _blinkUntil = now + 135;
+    _nextBlink = now + 2600 + (millis() % 2800);
   }
-  _gazeX += (_gazeTgtX - _gazeX) * 0.14f;
-  _gazeY += (_gazeTgtY - _gazeY) * 0.14f;
+  if ((long)(_blinkUntil - now) > 0) f = FACE_BLINK;
+  _curFace = f;
 
-  if (_textActive && now >= _textUntil) {
-    _textActive = false;
+  // Gentle curious gaze wander
+  if (now >= _nextWander && (long)(_gazeHoldUntil - now) <= 0) {
+    int r = (int)((now / 37) % 6);
+    _gazeTgtX = (r == 0) ? -5.0f : (r == 1) ? 5.0f : 0.0f;
+    _gazeTgtY = (r == 2) ? -2.0f : (r == 3) ? 2.0f : 0.0f;
+    _nextWander = now + 2200 + (millis() % 1800);
+  }
+  _gazeX += (_gazeTgtX - _gazeX) * 0.16f;
+  _gazeY += (_gazeTgtY - _gazeY) * 0.16f;
+
+  float bob = sinf(now * 0.0028f) * 1.4f;
+  int lx = (int)(36 + _gazeX);
+  int rx = (int)(92 + _gazeX);
+  int cy = (int)(29 + _gazeY + bob);
+
+  if (f == FACE_GIGGLE) {
+    // Bouncing squinted > < eyes with happy giggle shake!
+    int sx = (int)(sinf(now * 0.045f) * 2.5f);
+    int sy = (int)(cosf(now * 0.032f) * 2.0f);
+    for (int t = 0; t < 3; t++) {
+      _disp.drawLine(lx - 12 + sx, cy - 10 + sy + t, lx + 8 + sx, cy + sy + t, SSD1306_WHITE);
+      _disp.drawLine(lx + 8 + sx, cy + sy + t, lx - 12 + sx, cy + 10 + sy + t, SSD1306_WHITE);
+      _disp.drawLine(rx + 12 + sx, cy - 10 + sy + t, rx - 8 + sx, cy + sy + t, SSD1306_WHITE);
+      _disp.drawLine(rx - 8 + sx, cy + sy + t, rx + 12 + sx, cy + 10 + sy + t, SSD1306_WHITE);
+    }
+    for (int k = 0; k < 3; k++) {
+      _disp.drawLine(lx - 20 + k * 4, cy + 18, lx - 17 + k * 4, cy + 14, SSD1306_WHITE);
+      _disp.drawLine(rx + 10 + k * 4, cy + 18, rx + 13 + k * 4, cy + 14, SSD1306_WHITE);
+    }
+    // Wide giggling open smile (half-circle)
+    _disp.fillCircle(64, 48 + sy, 8, SSD1306_WHITE);
+    _disp.fillRect(55, 40 + sy, 19, 9, SSD1306_BLACK);
+  } else if (f == FACE_LOVE) {
+    // Adorable bouncing heart eyes!
+    int beat = ((now / 260UL) % 2) ? 1 : 0;
+    int r = 8 + beat;
+    auto drawHeart = [&](int hx, int hy) {
+      _disp.fillCircle(hx - r + 2, hy - 4, r, SSD1306_WHITE);
+      _disp.fillCircle(hx + r - 2, hy - 4, r, SSD1306_WHITE);
+      _disp.fillTriangle(hx - r * 2 + 2, hy - 1, hx + r * 2 - 2, hy - 1, hx, hy + r * 2, SSD1306_WHITE);
+    };
+    drawHeart(lx, cy);
+    drawHeart(rx, cy);
+    _disp.drawCircleHelper(60, 52, 4, 4, SSD1306_WHITE);
+    _disp.drawCircleHelper(60, 52, 4, 8, SSD1306_WHITE);
+    _disp.drawCircleHelper(68, 52, 4, 4, SSD1306_WHITE);
+    _disp.drawCircleHelper(68, 52, 4, 8, SSD1306_WHITE);
+  } else if (f == FACE_WINK) {
+    // Left eye big & sparkly, right eye playful curved wink!
+    _disp.fillRoundRect(lx - 17, cy - 19, 34, 38, 13, SSD1306_WHITE);
+    _disp.fillRoundRect(lx - 12, cy - 14, 24, 29, 9, SSD1306_BLACK);
+    _disp.fillCircle(lx - 5, cy - 7, 5, SSD1306_WHITE);
+    _disp.fillCircle(lx + 5, cy + 6, 2, SSD1306_WHITE);
+    for (int t = 0; t < 4; t++) {
+      _disp.drawCircleHelper(rx, cy + 8 + t, 15, 1, SSD1306_WHITE);
+      _disp.drawCircleHelper(rx, cy + 8 + t, 15, 2, SSD1306_WHITE);
+    }
+    _disp.drawCircleHelper(60, 52, 4, 4, SSD1306_WHITE);
+    _disp.drawCircleHelper(60, 52, 4, 8, SSD1306_WHITE);
+    _disp.drawCircleHelper(68, 52, 4, 4, SSD1306_WHITE);
+    _disp.drawCircleHelper(68, 52, 4, 8, SSD1306_WHITE);
+  } else if (f == FACE_HAPPY) {
+    // Big adorable smiling ^ ^ cat eyes
+    for (int t = 0; t < 4; t++) {
+      _disp.drawCircleHelper(lx, cy + 9 + t, 16, 1, SSD1306_WHITE);
+      _disp.drawCircleHelper(lx, cy + 9 + t, 16, 2, SSD1306_WHITE);
+      _disp.drawCircleHelper(rx, cy + 9 + t, 16, 1, SSD1306_WHITE);
+      _disp.drawCircleHelper(rx, cy + 9 + t, 16, 2, SSD1306_WHITE);
+    }
+    // Cute blush ticks (///   ///)
+    for (int k = 0; k < 3; k++) {
+      _disp.drawLine(lx - 20 + k * 4, cy + 16, lx - 17 + k * 4, cy + 12, SSD1306_WHITE);
+      _disp.drawLine(rx + 10 + k * 4, cy + 16, rx + 13 + k * 4, cy + 12, SSD1306_WHITE);
+    }
+    // Happy :3 cat mouth
+    _disp.drawCircleHelper(60, 50, 5, 4, SSD1306_WHITE);
+    _disp.drawCircleHelper(60, 50, 5, 8, SSD1306_WHITE);
+    _disp.drawCircleHelper(68, 50, 5, 4, SSD1306_WHITE);
+    _disp.drawCircleHelper(68, 50, 5, 8, SSD1306_WHITE);
+    _disp.fillTriangle(62, 47, 66, 47, 64, 50, SSD1306_WHITE);
+  } else if (f == FACE_BLINK || f == FACE_SLEEPY) {
+    // Soft curved sleepy/blink eyelashes
+    for (int t = 0; t < 3; t++) {
+      _disp.drawCircleHelper(lx, cy - 3 + t, 14, 4, SSD1306_WHITE);
+      _disp.drawCircleHelper(lx, cy - 3 + t, 14, 8, SSD1306_WHITE);
+      _disp.drawCircleHelper(rx, cy - 3 + t, 14, 4, SSD1306_WHITE);
+      _disp.drawCircleHelper(rx, cy - 3 + t, 14, 8, SSD1306_WHITE);
+    }
+    // Peaceful tiny mouth
+    _disp.drawCircleHelper(61, 51, 3, 4, SSD1306_WHITE);
+    _disp.drawCircleHelper(67, 51, 3, 8, SSD1306_WHITE);
+  } else {
+    // Big adorable anime / cartoon cat eyes with dual sparkle glints!
+    float tgtW = (f == FACE_SURPRISED) ? 36.0f : 34.0f;
+    float tgtH = (f == FACE_SURPRISED) ? 42.0f : (f == FACE_CURIOUS) ? 39.0f : 38.0f;
+    _eyeH += (tgtH - _eyeH) * 0.25f;
+    _eyeW += (tgtW - _eyeW) * 0.25f;
+    int ew = (int)_eyeW;
+    int eh = (int)_eyeH;
+    int er = 13;
+
+    _disp.fillRoundRect(lx - ew / 2, cy - eh / 2, ew, eh, er, SSD1306_WHITE);
+    _disp.fillRoundRect(rx - ew / 2, cy - eh / 2, ew, eh, er, SSD1306_WHITE);
+
+    // Big cute dark pupil depth + bright dual sparkles inside each eye
+    _disp.fillRoundRect(lx - ew / 2 + 5, cy - eh / 2 + 5, ew - 10, eh - 9, 9, SSD1306_BLACK);
+    _disp.fillRoundRect(rx - ew / 2 + 5, cy - eh / 2 + 5, ew - 10, eh - 9, 9, SSD1306_BLACK);
+
+    // Large upper-left sparkle (gives unmistakable cartoon/cat shine!)
+    _disp.fillCircle(lx - 5 + (int)(_gazeX * 0.35f), cy - 7 + (int)(_gazeY * 0.3f), 5, SSD1306_WHITE);
+    _disp.fillCircle(rx - 5 + (int)(_gazeX * 0.35f), cy - 7 + (int)(_gazeY * 0.3f), 5, SSD1306_WHITE);
+    // Tiny secondary lower-right sparkle
+    _disp.fillCircle(lx + 5 + (int)(_gazeX * 0.25f), cy + 6 + (int)(_gazeY * 0.2f), 2, SSD1306_WHITE);
+    _disp.fillCircle(rx + 5 + (int)(_gazeX * 0.25f), cy + 6 + (int)(_gazeY * 0.2f), 2, SSD1306_WHITE);
+
+    // Subtle cute cat nose + mouth (o on curious/surprised, :3 otherwise)
+    int ny = 52;
+    if (f == FACE_SURPRISED) {
+      _disp.drawCircle(64, ny + 1, 4, SSD1306_WHITE);
+    } else if (f == FACE_CURIOUS) {
+      _disp.drawCircle(64, ny + 1, 2, SSD1306_WHITE);
+    } else {
+      _disp.fillTriangle(62, ny - 2, 66, ny - 2, 64, ny + 1, SSD1306_WHITE);
+      _disp.drawCircleHelper(60, ny + 1, 4, 4, SSD1306_WHITE);
+      _disp.drawCircleHelper(60, ny + 1, 4, 8, SSD1306_WHITE);
+      _disp.drawCircleHelper(68, ny + 1, 4, 4, SSD1306_WHITE);
+      _disp.drawCircleHelper(68, ny + 1, 4, 8, SSD1306_WHITE);
+    }
   }
 
-  FaceExpr expr = resolveExpr(now, snap);
-  _curShownExpr = expr;
-  EyeRig tgt    = targetRigForExpr(expr);
-  const float alpha = 0.30f;
-  _curRig.w      += (tgt.w      - _curRig.w)      * alpha;
-  _curRig.h      += (tgt.h      - _curRig.h)      * alpha;
-  _curRig.r      += (tgt.r      - _curRig.r)      * alpha;
-  _curRig.lidTop += (tgt.lidTop - _curRig.lidTop) * alpha;
-  _curRig.lidBot += (tgt.lidBot - _curRig.lidBot) * alpha;
-  _curRig.slant  += (tgt.slant  - _curRig.slant)  * alpha;
-  _curRig.pupilR += (tgt.pupilR - _curRig.pupilR) * alpha;
-  _curRig.lookX   = _gazeX;
-  _curRig.lookY   = _gazeY;
+  (void)snap;
+}
+
+void OledUi::drawStopwatchPage(const ClockSnapshot& clk) {
+  _disp.setTextSize(1);
+  _disp.setTextColor(SSD1306_WHITE);
+  _disp.setCursor(2, 1);
+  _disp.print("STOPWATCH");
+  _disp.drawRoundRect(92, 0, 34, 10, 2, SSD1306_WHITE);
+  _disp.setCursor(98, 2);
+  _disp.print(clk.swRunning ? "RUN" : (clk.swElapsedMs > 0 ? "STOP" : "RDY"));
+  _disp.drawFastHLine(2, 12, 124, SSD1306_WHITE);
+
+  char buf[16];
+  RtcClock::formatStopwatch(clk.swElapsedMs, buf, sizeof(buf));
+  int tw = (int)strlen(buf) * 12;
+  _disp.setTextSize(2);
+  _disp.setCursor((SCREEN_WIDTH - tw) / 2, 22);
+  _disp.print(buf);
+
+  _disp.drawFastHLine(2, 46, 124, SSD1306_WHITE);
+  _disp.setTextSize(1);
+  if (clk.swTotalLaps > 0) {
+    char lbuf[16];
+    RtcClock::formatStopwatch(clk.swLastLapMs, lbuf, sizeof(lbuf));
+    _disp.setCursor(2, 52);
+    _disp.printf("LAP %lu", (unsigned long)clk.swTotalLaps);
+    _disp.setCursor(74, 52);
+    _disp.print(lbuf);
+  } else {
+    _disp.setCursor(2, 52);
+    _disp.print("CH:Go HD:Lap C+H:Rst");
+  }
+}
+
+void OledUi::drawCountdownPage(const ClockSnapshot& clk) {
+  _disp.setTextSize(1);
+  _disp.setTextColor(SSD1306_WHITE);
+  _disp.setCursor(2, 1);
+  _disp.print("COUNTDOWN");
+  _disp.drawRoundRect(92, 0, 34, 10, 2, SSD1306_WHITE);
+  _disp.setCursor(97, 2);
+  _disp.print(clk.cdFinished ? "DONE" : (clk.cdRunning ? "RUN" : "SET"));
+  _disp.drawFastHLine(2, 12, 124, SSD1306_WHITE);
+
+  char buf[16];
+  RtcClock::formatCountdown(clk.cdRemainMs, buf, sizeof(buf));
+  int tw = (int)strlen(buf) * 12;
+  _disp.setTextSize(2);
+  _disp.setTextColor(SSD1306_WHITE);
+  _disp.setCursor((SCREEN_WIDTH - tw) / 2, 19);
+  _disp.print(buf);
+
+  // Clean remaining bar (y=41..47) — zero overlap with text above or below
+  _disp.drawRoundRect(8, 41, 112, 7, 2, SSD1306_WHITE);
+  if (clk.cdTotalMs > 0) {
+    int fw = (int)((108ULL * clk.cdRemainMs) / clk.cdTotalMs);
+    if (fw > 0) _disp.fillRect(10, 43, fw, 3, SSD1306_WHITE);
+  }
+
+  // Short single-line hint (fits easily inside 128px with ZERO wrap/clip!)
+  _disp.setTextSize(1);
+  _disp.setTextColor(SSD1306_WHITE);
+  const char* hint = clk.cdRunning ? "CH:Stop C+H:Rst" : "CH:Go HD:Set C+H:Rst";
+  int hw = (int)strlen(hint) * 6;
+  _disp.setCursor((SCREEN_WIDTH - hw) / 2, 54);
+  _disp.print(hint);
+}
+
+static void formatSpeedCompact(float mbps, char* out, size_t len) {
+  if (mbps <= 0.0005f) {
+    strlcpy(out, "--", len);
+  } else if (mbps < 1.0f) {
+    int kbps = (int)lroundf(mbps * 1000.0f);
+    if (kbps < 1) kbps = 1;
+    snprintf(out, len, "%dK", kbps);
+  } else {
+    int m = (int)lroundf(mbps);
+    snprintf(out, len, "%dM", m);
+  }
+}
+
+void OledUi::drawNetPage(const NetSummary& net) {
+  _disp.setTextSize(1);
+  _disp.setTextColor(SSD1306_WHITE);
+
+  // Row 1: SSID + signal bars
+  _disp.setCursor(2, 2);
+  if (net.staConnected) {
+    char sbuf[16];
+    strlcpy(sbuf, net.ssid, sizeof(sbuf));
+    _disp.print(sbuf);
+  } else if (net.staConnecting) {
+    _disp.print("Connecting...");
+  } else if (net.apMode) {
+    _disp.print("AP: Noby-Setup");
+  } else {
+    _disp.print("Wi-Fi Offline");
+  }
+  drawSignalBars(113, 1, net.staConnected, net.rssi);
+
+  // Row 2: IP address
+  _disp.drawFastHLine(2, 14, 124, SSD1306_WHITE);
+  _disp.setCursor(2, 19);
+  if (net.staConnected) _disp.printf("IP: %s", net.staIp);
+  else if (net.apMode)  _disp.printf("IP: %s", net.apIp);
+  else                  _disp.print("IP: ---");
+
+  // Row 3: Ping
+  _disp.setCursor(2, 35);
+  if (!net.staConnected) {
+    _disp.print("PING: ---");
+  } else if (net.pingOk) {
+    _disp.printf("PING: %.0fms  L%u%%", net.lastPingMs, net.lossPct);
+  } else {
+    _disp.print("PING: WAIT / LOST");
+  }
+
+  // Row 4: Crisp vector Down/Up arrows + compact integer value (NO "0.")
+  if (net.speedRunning) {
+    _disp.setCursor(2, 51);
+    _disp.print(net.speedStatus);
+  } else {
+    char dlBuf[10], ulBuf[10];
+    formatSpeedCompact(net.downMbps, dlBuf, sizeof(dlBuf));
+    formatSpeedCompact(net.upMbps,   ulBuf, sizeof(ulBuf));
+    // Down arrow at (4, 51..58)
+    _disp.drawFastVLine(5, 51, 7, SSD1306_WHITE);
+    _disp.drawLine(2, 55, 5, 58, SSD1306_WHITE);
+    _disp.drawLine(8, 55, 5, 58, SSD1306_WHITE);
+    _disp.setCursor(13, 51);
+    _disp.print(dlBuf);
+    // Up arrow at (68, 51..58)
+    _disp.drawFastVLine(69, 51, 7, SSD1306_WHITE);
+    _disp.drawLine(66, 54, 69, 51, SSD1306_WHITE);
+    _disp.drawLine(72, 54, 69, 51, SSD1306_WHITE);
+    _disp.setCursor(77, 51);
+    _disp.print(ulBuf);
+  }
+}
+
+void OledUi::drawAlarmsPage(const AlarmItem alarms[MAX_ALARMS]) {
+  _disp.setTextSize(1);
+  _disp.setTextColor(SSD1306_WHITE);
+  _disp.setCursor(2, 1);
+  _disp.print("ALARMS (12H)");
+  _disp.drawFastHLine(2, 12, 124, SSD1306_WHITE);
+
+  for (int i = 0; i < 3; i++) {
+    uint8_t h24 = alarms[i].hour24;
+    bool pm = (h24 >= 12);
+    uint8_t h12 = h24 % 12;
+    if (h12 == 0) h12 = 12;
+    _disp.setCursor(2, 17 + i * 16);
+    _disp.printf("%s %2d:%02d %s  %s",
+                 alarms[i].enabled ? "[ON]" : "[--]",
+                 h12, alarms[i].minute, pm ? "PM" : "AM",
+                 alarms[i].enabled ? "" : "");
+  }
+}
+
+void OledUi::drawSetupApPage(const NetSummary& net) {
+  _disp.setTextSize(1);
+  _disp.setTextColor(SSD1306_WHITE);
+  _disp.setCursor(2, 2);
+  _disp.print(net.apMode ? "AP READY  CH6" : "AP STARTING...");
+  _disp.drawFastHLine(2, 13, 124, SSD1306_WHITE);
+  _disp.setCursor(4, 20);
+  _disp.printf("WiFi: %s", _cfg ? _cfg->apSsid : DEFAULT_AP_SSID);
+  _disp.setCursor(4, 34);
+  _disp.printf("Pass: %s", _cfg ? _cfg->apPass : DEFAULT_AP_PASS);
+  _disp.setCursor(4, 50);
+  _disp.printf("http://%s", net.apIp[0] ? net.apIp : "192.168.4.1");
+}
+
+void OledUi::drawAlarmRingPage(unsigned long now, const ClockSnapshot& clk) {
+  bool inv = ((now / 320UL) % 2) == 0;
+  if (inv) _disp.drawRoundRect(1, 1, 126, 62, 5, SSD1306_WHITE);
+  _disp.setTextSize(1);
+  _disp.setTextColor(SSD1306_WHITE);
+  int lw = (int)strlen(clk.alarmLabel) * 6;
+  _disp.setCursor((SCREEN_WIDTH - lw) / 2, 9);
+  _disp.print(clk.alarmLabel);
+
+  char tbuf[12];
+  snprintf(tbuf, sizeof(tbuf), "%d:%02d %s", clk.hour12, clk.minute, clk.isPm ? "PM" : "AM");
+  int tw = (int)strlen(tbuf) * 12;
+  _disp.setTextSize(2);
+  _disp.setCursor((SCREEN_WIDTH - tw) / 2, 24);
+  _disp.print(tbuf);
+
+  _disp.setTextSize(1);
+  _disp.setCursor(28, 49);
+  _disp.print("TAP TO STOP");
+}
+
+void OledUi::drawMenuPage() {
+  const int count = MA_COUNT - 1;
+  _disp.setTextSize(1);
+  _disp.setTextColor(SSD1306_WHITE);
+  _disp.setCursor(2, 1);
+  _disp.print("MENU");
+  _disp.setCursor(62, 1);
+  _disp.print("L-Hold:Back");
+  _disp.drawFastHLine(2, 11, 124, SSD1306_WHITE);
+
+  int start = (int)_menuCursor - 1;
+  if (start < 0) start = 0;
+  if (start > count - 3) start = count - 3;
+
+  for (int row = 0; row < 3; row++) {
+    int idx = start + row;
+    int y = 15 + row * 16;
+    if (idx == _menuCursor) {
+      _disp.fillRoundRect(2, y, 124, 14, 3, SSD1306_WHITE);
+      _disp.setTextColor(SSD1306_BLACK);
+      _disp.setCursor(8, y + 3);
+      _disp.print("> ");
+      _disp.print(MENU_LABELS[idx]);
+      _disp.setTextColor(SSD1306_WHITE);
+    } else {
+      _disp.setCursor(14, y + 3);
+      _disp.print(MENU_LABELS[idx]);
+    }
+  }
+}
+
+void OledUi::drawChordBar(const RobotSnapshot& snap) {
+  if (!snap.chordActive) return;
+  _disp.fillRect(10, 0, 108, 12, SSD1306_BLACK);
+  _disp.drawRoundRect(10, 0, 108, 11, 2, SSD1306_WHITE);
+  int tw = (int)strlen(snap.chordHint) * 6;
+  _disp.setTextSize(1);
+  _disp.setTextColor(SSD1306_WHITE);
+  _disp.setCursor((SCREEN_WIDTH - tw) / 2, 2);
+  _disp.print(snap.chordHint);
+  _disp.fillRect(0, 62, (SCREEN_WIDTH * snap.chordPct) / 100, 2, SSD1306_WHITE);
+}
+
+void OledUi::drawToast() {
+  if (!_toastActive) return;
+  if ((long)(millis() - _toastUntil) >= 0) {
+    _toastActive = false;
+    return;
+  }
+  // Full-screen clean replacement card (NEVER overlays the eyes!)
+  _disp.clearDisplay();
+  _disp.drawRoundRect(3, 5, 122, 54, 6, SSD1306_WHITE);
+  _disp.setTextColor(SSD1306_WHITE);
+
+  size_t len = strlen(_toastText);
+  if (len <= 9) {
+    // Big crisp size-2 text centered cleanly (readable from 60 cm!)
+    _disp.setTextSize(2);
+    int tw = (int)len * 12;
+    _disp.setCursor((SCREEN_WIDTH - tw) / 2, 24);
+    _disp.print(_toastText);
+  } else {
+    // Clean size-1 centered text with comfortable margin
+    _disp.setTextSize(1);
+    int tw = (int)len * 6;
+    if (tw <= 112) {
+      _disp.setCursor((SCREEN_WIDTH - tw) / 2, 28);
+      _disp.print(_toastText);
+    } else {
+      // Split cleanly onto 2 centered lines near space
+      char l1[24] = {0}, l2[24] = {0};
+      const char* sp = strrchr(_toastText, ' ');
+      if (sp && (sp - _toastText) < 18) {
+        size_t n1 = sp - _toastText;
+        memcpy(l1, _toastText, n1); l1[n1] = '\0';
+        strlcpy(l2, sp + 1, sizeof(l2));
+      } else {
+        memcpy(l1, _toastText, 12); l1[12] = '\0';
+        strlcpy(l2, _toastText + 12, sizeof(l2));
+      }
+      _disp.setCursor((SCREEN_WIDTH - (int)strlen(l1) * 6) / 2, 22);
+      _disp.print(l1);
+      _disp.setCursor((SCREEN_WIDTH - (int)strlen(l2) * 6) / 2, 35);
+      _disp.print(l2);
+    }
+  }
+}
+
+void OledUi::tick(unsigned long now, const RobotSnapshot& snap, const NetSummary& net, const AlarmItem alarms[MAX_ALARMS]) {
+  if (!_ok || _off) return;
+  if (_cfg && !_dimmed) applyContrast(_cfg->oledContrast);
+
+  // If toast is active (and not ringing an alarm), momentarily REPLACE the whole screen (eyes hidden!)
+  if (_page != PAGE_ALARM_RING && _toastActive) {
+    if ((long)(now - _toastUntil) < 0) {
+      drawToast();
+      _disp.display();
+      return;
+    } else {
+      _toastActive = false;
+    }
+  }
 
   _disp.clearDisplay();
-
   switch (_page) {
-    case PAGE_NET:   drawNetPage(snap, net);   break;
-    case PAGE_BRAIN: drawBrainPage(snap);      break;
-    case PAGE_IO:    drawIoPage(snap);         break;
-    case PAGE_MENU:  drawMenuPage(snap);       break;
-    case PAGE_FACE:
-    default: {
-      if (_cfg && _cfg->hudEnabled) drawTopHud(snap, net);
-      if (_textActive && strlen(_textBuf) > 19) {
-        drawMultiLineNote(expr, _textBuf);
-      } else {
-        drawFaceView(expr, snap, _textActive);
-        if (_textActive) drawSpeechBar(_textBuf);
-      }
-      break;
-    }
+    case PAGE_CLOCK:      drawClockPage(now, snap.clk, net); break;
+    case PAGE_FACE:       drawFacePage(now, snap); break;
+    case PAGE_STOPWATCH:  drawStopwatchPage(snap.clk); break;
+    case PAGE_COUNTDOWN:  drawCountdownPage(snap.clk); break;
+    case PAGE_NET:        drawNetPage(net); break;
+    case PAGE_ALARMS:     drawAlarmsPage(alarms); break;
+    case PAGE_SETUP_AP:   drawSetupApPage(net); break;
+    case PAGE_ALARM_RING: drawAlarmRingPage(now, snap.clk); break;
+    case PAGE_MENU:       drawMenuPage(); break;
+    default:              drawFacePage(now, snap); break;
   }
-
+  if (_page != PAGE_ALARM_RING) {
+    drawChordBar(snap);
+  }
   _disp.display();
 
-  // FPS measurement
-  _frameCounter++;
-  if (now - _fpsWindowMs >= 1000UL) {
-    _fps = _frameCounter;
-    _frameCounter = 0;
-    _fpsWindowMs  = now;
+  _frames++;
+  if (now - _fpsWinMs >= 1000UL) {
+    _fps = _frames;
+    _frames = 0;
+    _fpsWinMs = now;
   }
 }
