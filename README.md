@@ -88,13 +88,13 @@ All files use atomic temp-file + rename writes.
 Required User Libraries: `Adafruit GFX Library`, `Adafruit SSD1306` (with `Adafruit BusIO`) on ESP32 core `3.3.11`.
 
 ```bash
-arduino-cli compile --fqbn esp32:esp32:esp32:PartitionScheme=huge_app /home/sandeep/.gemini/antigravity/scratch/Noby
-arduino-cli upload -p /dev/ttyUSB0 --fqbn esp32:esp32:esp32:PartitionScheme=huge_app /home/sandeep/.gemini/antigravity/scratch/Noby
+arduino-cli compile --fqbn esp32:esp32:esp32:PartitionScheme=huge_app .
+arduino-cli upload -p /dev/ttyUSB0 --fqbn esp32:esp32:esp32:PartitionScheme=huge_app .
 ```
 
 USB localhost cockpit (stop it before flashing over `/dev/ttyUSB0`):
 
 ```bash
-python3 /home/sandeep/.gemini/antigravity/scratch/Noby/usb_proxy.py
+python3 usb_proxy.py
 # Open http://127.0.0.1:8080
 ```

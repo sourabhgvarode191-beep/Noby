@@ -5,7 +5,7 @@
 ## 1. Hardware & Identity
 - **Robot:** Noby ESP32 Robot (tank-drive differential wheels, N20 gear motors; heatsink mounted on ESP32)
 - **MCU:** `ESP32-D0WD-V3` (revision v3.1, dual-core Xtensa @ 240 MHz, Wi-Fi + Bluetooth/BLE)
-- **Board MAC:** `28:05:a5:32:a2:e4`
+- **Board MAC:** `<board-mac>` (read via `esptool` / Serial on your unit)
 - **Serial Port:** `/dev/ttyUSB0` (`115200` baud)
 - **Partition Scheme:** **`huge_app`** (`3 MB APP / 1 MB SPIFFS`, no Wi-Fi OTA — full BLE + Wi-Fi simultaneously; USB `.bin` flashing supported via `usb_proxy.py`)
 - **Required Arduino Libraries:** `Adafruit GFX Library` (1.12.6), `Adafruit SSD1306` (2.5.17), `Adafruit BusIO` (1.17.4), ESP32 core `3.3.11` (all BLE/WiFi/LittleFS/HTTP/mDNS/lwIP built-in)
@@ -35,7 +35,7 @@
 ---
 
 ## 2. Exact File Locations & Roles
-Project root: `/home/sandeep/.gemini/antigravity/scratch/Noby/`
+Project root: `<project-root>/Noby/`
 
 | File | Purpose |
 |---|---|
@@ -63,12 +63,12 @@ Project root: `/home/sandeep/.gemini/antigravity/scratch/Noby/`
 
 ## 3. Build & Flash Commands (`huge_app`)
 ```bash
-arduino-cli compile --fqbn esp32:esp32:esp32:PartitionScheme=huge_app /home/sandeep/.gemini/antigravity/scratch/Noby
-arduino-cli upload -p /dev/ttyUSB0 --fqbn esp32:esp32:esp32:PartitionScheme=huge_app /home/sandeep/.gemini/antigravity/scratch/Noby
+arduino-cli compile --fqbn esp32:esp32:esp32:PartitionScheme=huge_app .
+arduino-cli upload -p /dev/ttyUSB0 --fqbn esp32:esp32:esp32:PartitionScheme=huge_app .
 ```
 Start USB localhost bridge (no Wi-Fi/AP isolation needed):
 ```bash
-python3 /home/sandeep/.gemini/antigravity/scratch/Noby/usb_proxy.py
+python3 usb_proxy.py
 # Open http://127.0.0.1:8080
 ```
 *Note: Always stop `usb_proxy.py` before flashing over `/dev/ttyUSB0`.*
@@ -106,4 +106,4 @@ python3 /home/sandeep/.gemini/antigravity/scratch/Noby/usb_proxy.py
 - **Network:** Auto-pings `WiFi.gatewayIP()`; RAM-only 24-pt history graphs; no speed results written to flash; compact integer `K`/`M` arrows (no `0.`).
 - **Why not Blood (`anomalyco/blood`)?** Blood has no `xtensa-esp32-elf` target (supports x86_64/arm64/wasm32 only) and is pre-alpha.
 - **Motor power note:** Motors were manually disconnected during bench testing; TB6612 code + joystick + Emergency STOP are intact and ready when power is connected.
-- **Network note:** Default laptop Wi-Fi during development was `natureveda1` (`192.168.31.0/24`, router `192.168.31.1`, robot got `192.168.31.137`, mDNS `noby.local`). Store Wi-Fi credentials locally in `local_secrets.h` (never commit/zip).
+- **Network note:** Configure your Wi-Fi via Setup AP, Web Cockpit, or local `local_secrets.h` (gitignored, never commit/zip). mDNS hostname is `noby.local`.

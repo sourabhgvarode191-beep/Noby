@@ -7,7 +7,7 @@ Hardware summary extracted from the `NobyOS 3.4.0` firmware (`config.h`, `robot_
 - **Board Target:** `ESP32 Dev Module` — **`huge_app`** partition scheme (3 MB APP partition; no Wi-Fi OTA)
 - **Arduino Core:** ESP32 core `3.3.11`
 - **Wireless:** Wi-Fi + Bluetooth/BLE (BLE NUS runs alongside Wi-Fi under `huge_app`)
-- **MAC Address (connected unit):** `28:05:a5:32:a2:e4`
+- **MAC Address:** `<board-mac>` (unit-specific)
 - **Serial Interface:** USB-to-Serial (`/dev/ttyUSB0`, `115200` baud CLI + `@@JSON@@` bridge)
 
 ## 2. Complete Pinout
