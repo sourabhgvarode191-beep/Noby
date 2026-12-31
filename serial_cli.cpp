@@ -152,6 +152,10 @@ void SerialCli::execLine(const char* line, const RobotSnapshot& snap, const NetS
     Serial.println(memoryFs.serializeConfigJson(*_cfg));
     return;
   }
+  if (!strcmp(line, "get_pin") && _cfg) {
+    Serial.printf("@@JSON@@{\"pin\":\"%s\"}\n", _cfg->authPin);
+    return;
+  }
   if (!strcmp(line, "get_wifi") && _wifiList && _wifiCount) {
     Serial.print("@@JSON@@");
     Serial.println(memoryFs.serializeWifiJson(_wifiList, *_wifiCount, true));

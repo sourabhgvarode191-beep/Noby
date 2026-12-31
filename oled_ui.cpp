@@ -510,15 +510,22 @@ void OledUi::drawAlarmsPage(const AlarmItem alarms[MAX_ALARMS]) {
 void OledUi::drawSetupApPage(const NetSummary& net) {
   _disp.setTextSize(1);
   _disp.setTextColor(SSD1306_WHITE);
-  _disp.setCursor(2, 2);
+  _disp.setCursor(2, 1);
   _disp.print(net.apMode ? "AP READY  CH6" : "AP STARTING...");
-  _disp.drawFastHLine(2, 13, 124, SSD1306_WHITE);
-  _disp.setCursor(4, 20);
-  _disp.printf("WiFi: %s", _cfg ? _cfg->apSsid : DEFAULT_AP_SSID);
-  _disp.setCursor(4, 34);
-  _disp.printf("Pass: %s", _cfg ? _cfg->apPass : DEFAULT_AP_PASS);
-  _disp.setCursor(4, 50);
-  _disp.printf("http://%s", net.apIp[0] ? net.apIp : "192.168.4.1");
+  _disp.drawFastHLine(2, 11, 124, SSD1306_WHITE);
+  char buf[22];
+  snprintf(buf, sizeof(buf), "WiFi:%.15s", _cfg ? _cfg->apSsid : DEFAULT_AP_SSID);
+  _disp.setCursor(2, 15);
+  _disp.print(buf);
+  snprintf(buf, sizeof(buf), "Pass:%.15s", _cfg ? _cfg->apPass : "");
+  _disp.setCursor(2, 27);
+  _disp.print(buf);
+  snprintf(buf, sizeof(buf), "PIN: %s", _cfg ? _cfg->authPin : "------");
+  _disp.setCursor(2, 39);
+  _disp.print(buf);
+  snprintf(buf, sizeof(buf), "http://%s", net.apIp[0] ? net.apIp : "192.168.4.1");
+  _disp.setCursor(2, 52);
+  _disp.print(buf);
 }
 
 void OledUi::drawAlarmRingPage(unsigned long now, const ClockSnapshot& clk) {

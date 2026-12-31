@@ -74,8 +74,31 @@ static void wsSendText(WiFiClient& c, const String& payload) {
   c.write((const uint8_t*)payload.c_str(), len);
 }
 
+static bool isAllowedWsOrigin(const String& origin) {
+  if (!origin.length()) return true; // Non-browser native clients omit Origin
+  String o = origin;
+  o.trim();
+  o.toLowerCase();
+  if (o.startsWith("http://")) o = o.substring(7);
+  else if (o.startsWith("https://")) o = o.substring(8);
+  else return false;
+  int slash = o.indexOf('/');
+  if (slash >= 0) o = o.substring(0, slash);
+  int colon = o.indexOf(':');
+  if (colon >= 0) o = o.substring(0, colon);
+
+  if (o == "192.168.4.1" || o == MDNS_HOSTNAME ".local") return true;
+  String apIp = WiFi.softAPIP().toString();
+  if (apIp.length() && o == apIp) return true;
+  if (WiFi.status() == WL_CONNECTED) {
+    String staIp = WiFi.localIP().toString();
+    if (staIp.length() && o == staIp) return true;
+  }
+  return false;
+}
+
 static bool wsHandshake(WiFiClient& c) {
-  String key, line;
+  String key, origin, line;
   unsigned long deadline = millis() + 350;
   while (!timeReached((uint32_t)millis(), (uint32_t)deadline)) {
     if (!c.available()) { delay(1); continue; }
@@ -83,14 +106,23 @@ static bool wsHandshake(WiFiClient& c) {
     if (ch == '\r') continue;
     if (ch == '\n') {
       if (line.length() == 0) break;
-      if (line.startsWith("Sec-WebSocket-Key:") || line.startsWith("sec-websocket-key:")) {
+      String low = line;
+      low.toLowerCase();
+      if (low.startsWith("sec-websocket-key:")) {
         key = line.substring(line.indexOf(':') + 1);
         key.trim();
+      } else if (low.startsWith("origin:")) {
+        origin = line.substring(line.indexOf(':') + 1);
+        origin.trim();
       }
       line = "";
-    } else line += ch;
+    } else if (line.length() < 256) line += ch;
   }
   if (!key.length()) return false;
+  if (!isAllowedWsOrigin(origin)) {
+    c.print("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+    return false;
+  }
   String magic = key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
   uint8_t hash[20];
   mbedtls_sha1((const unsigned char*)magic.c_str(), magic.length(), hash);
@@ -164,6 +196,8 @@ void NetCockpit::enterSetupApMode() {
   _staConnecting = false;
   for (int i = 0; i < MAX_WS_CLIENTS; i++) {
     if (wsClients[i]) wsClients[i].stop();
+    _wsAuthed[i] = false;
+    _wsAuthFails[i] = 0;
   }
   if (_dnsStarted) { dnsServer.stop(); _dnsStarted = false; }
 
@@ -287,6 +321,8 @@ void NetCockpit::shutdownWifiForSleep() {
   netDiag.setPaused(true);
   for (int i = 0; i < MAX_WS_CLIENTS; i++) {
     if (wsClients[i]) wsClients[i].stop();
+    _wsAuthed[i] = false;
+    _wsAuthFails[i] = 0;
   }
   if (_dnsStarted) { dnsServer.stop(); _dnsStarted = false; }
   WiFi.disconnect(true);
@@ -321,10 +357,72 @@ void NetCockpit::getNetSummary(NetSummary& out) const {
   strlcpy(out.speedStatus, ds.speedStatus, sizeof(out.speedStatus));
 }
 
-void NetCockpit::handleWsCommand(const char* json) {
+bool NetCockpit::checkPin(const char* supplied) {
+  if (!_cfg || !_cfg->authPin[0]) return false;
+  uint32_t now = (uint32_t)millis();
+  if (_authLockUntilMs != 0 && !timeReached(now, _authLockUntilMs)) return false;
+  if (_authLockUntilMs != 0 && timeReached(now, _authLockUntilMs)) {
+    _authLockUntilMs = 0;
+    _authFailCount = 0;
+  }
+  if (MemoryFs::constTimeEq(supplied, _cfg->authPin)) {
+    _authFailCount = 0;
+    return true;
+  }
+  if (_authFailCount < 255) _authFailCount++;
+  if (_authFailCount >= 5) {
+    _authLockUntilMs = now + 15000UL;
+  }
+  return false;
+}
+
+bool NetCockpit::isAuthorizedHttp() {
+  if (!httpServer.hasHeader("X-Noby-Pin")) {
+    uint32_t now = (uint32_t)millis();
+    bool locked = (_authLockUntilMs != 0 && !timeReached(now, _authLockUntilMs));
+    httpServer.send(locked ? 429 : 401, "application/json",
+                    locked ? "{\"ok\":false,\"error\":\"locked\"}" : "{\"ok\":false,\"error\":\"pin required\"}");
+    return false;
+  }
+  String pin = httpServer.header("X-Noby-Pin");
+  if (!checkPin(pin.c_str())) {
+    uint32_t now = (uint32_t)millis();
+    bool locked = (_authLockUntilMs != 0 && !timeReached(now, _authLockUntilMs));
+    httpServer.send(locked ? 429 : 401, "application/json",
+                    locked ? "{\"ok\":false,\"error\":\"locked\"}" : "{\"ok\":false,\"error\":\"invalid pin\"}");
+    return false;
+  }
+  return true;
+}
+
+void NetCockpit::handleWsCommand(const char* json, int clientIdx) {
   touchActivity();
   char c[20] = {0};
   if (!wsGetStr(json, "c", c, sizeof(c))) return;
+  if (clientIdx >= 0 && clientIdx < MAX_WS_CLIENTS) {
+    if (!strcmp(c, "auth")) {
+      char pin[16] = {0};
+      wsGetStr(json, "pin", pin, sizeof(pin));
+      if (checkPin(pin)) {
+        _wsAuthed[clientIdx] = true;
+        _wsAuthFails[clientIdx] = 0;
+        if (wsClients[clientIdx] && wsClients[clientIdx].connected()) {
+          wsSendText(wsClients[clientIdx], "{\"auth\":true}");
+        }
+      } else {
+        _wsAuthed[clientIdx] = false;
+        _wsAuthFails[clientIdx]++;
+        if (wsClients[clientIdx] && wsClients[clientIdx].connected()) {
+          wsSendText(wsClients[clientIdx], "{\"auth\":false}");
+          if (_wsAuthFails[clientIdx] >= 3) {
+            wsClients[clientIdx].stop();
+          }
+        }
+      }
+      return;
+    }
+    if (!_wsAuthed[clientIdx]) return;
+  }
   CommandMsg m{};
   if      (!strcmp(c, "drive"))     { m.type = CMD_DRIVE; m.i1 = wsGetInt(json, "x", 0); m.i2 = wsGetInt(json, "y", 0); }
   else if (!strcmp(c, "stop"))      { m.type = CMD_STOP; }
@@ -360,6 +458,8 @@ void NetCockpit::pollWebSockets() {
         if (!wsClients[i] || !wsClients[i].connected()) {
           wsClients[i] = nc;
           wsClients[i].setNoDelay(true);
+          _wsAuthed[i] = false;
+          _wsAuthFails[i] = 0;
           placed = true;
           touchActivity();
           break;
@@ -376,9 +476,11 @@ void NetCockpit::pollWebSockets() {
       count++;
       while (wsClients[i].available() >= 2) {
         int r = wsReadTextFrame(wsClients[i], rxBuf, sizeof(rxBuf));
-        if (r < 0) { wsClients[i].stop(); count--; break; }
-        if (r > 0) handleWsCommand(rxBuf);
+        if (r < 0) { wsClients[i].stop(); _wsAuthed[i] = false; count--; break; }
+        if (r > 0) handleWsCommand(rxBuf, i);
       }
+    } else {
+      _wsAuthed[i] = false;
     }
   }
   _wsCount = count;
@@ -420,16 +522,30 @@ String NetCockpit::buildStatusJson(const RobotSnapshot& snap) {
 
 void NetCockpit::broadcastTelemetry(const RobotSnapshot& snap) {
   if (_wsCount == 0) return;
+  bool anyAuthed = false;
+  for (int i = 0; i < MAX_WS_CLIENTS; i++) {
+    if (wsClients[i] && wsClients[i].connected() && _wsAuthed[i]) { anyAuthed = true; break; }
+  }
+  if (!anyAuthed) return;
   String j = buildStatusJson(snap);
   for (int i = 0; i < MAX_WS_CLIENTS; i++) {
-    if (wsClients[i] && wsClients[i].connected()) wsSendText(wsClients[i], j);
+    if (wsClients[i] && wsClients[i].connected() && _wsAuthed[i]) wsSendText(wsClients[i], j);
   }
 }
 
 void NetCockpit::setupRoutes() {
+  const char* hdrKeys[] = { "X-Noby-Pin", "Origin", "Host" };
+  httpServer.collectHeaders(hdrKeys, 3);
+
   httpServer.on("/", HTTP_GET, [this]() {
     touchActivity();
     httpServer.send_P(200, "text/html", INDEX_HTML);
+  });
+
+  httpServer.on("/api/auth/check", HTTP_POST, [this]() {
+    touchActivity();
+    if (!isAuthorizedHttp()) return;
+    httpServer.send(200, "application/json", "{\"ok\":true}");
   });
 
   httpServer.onNotFound([this]() {
@@ -454,7 +570,8 @@ void NetCockpit::setupRoutes() {
 
   httpServer.on("/api/cmd", HTTP_POST, [this]() {
     touchActivity();
-    if (httpServer.hasArg("plain")) handleWsCommand(httpServer.arg("plain").c_str());
+    if (!isAuthorizedHttp()) return;
+    if (httpServer.hasArg("plain")) handleWsCommand(httpServer.arg("plain").c_str(), -1);
     httpServer.send(200, "application/json", "{\"ok\":true}");
   });
 
@@ -465,6 +582,7 @@ void NetCockpit::setupRoutes() {
 
   httpServer.on("/api/config", HTTP_POST, [this]() {
     touchActivity();
+    if (!isAuthorizedHttp()) return;
     if (!httpServer.hasArg("plain")) { httpServer.send(400, "text/plain", "Bad body"); return; }
     memoryFs.applyConfigJson(httpServer.arg("plain"), *_cfg);
     _cfg->firstBootDone = true;
@@ -480,6 +598,7 @@ void NetCockpit::setupRoutes() {
 
   httpServer.on("/api/wifi", HTTP_POST, [this]() {
     touchActivity();
+    if (!isAuthorizedHttp()) return;
     if (!httpServer.hasArg("plain") || !_wifiList || !_wifiCount) {
       httpServer.send(400, "text/plain", "Bad body");
       return;
@@ -499,6 +618,7 @@ void NetCockpit::setupRoutes() {
 
   httpServer.on("/api/alarms", HTTP_POST, [this]() {
     touchActivity();
+    if (!isAuthorizedHttp()) return;
     if (!httpServer.hasArg("plain")) { httpServer.send(400, "text/plain", "Bad body"); return; }
     memoryFs.applyAlarmsJson(httpServer.arg("plain"), _alarms);
     memoryFs.saveAlarms(_alarms);
@@ -513,6 +633,7 @@ void NetCockpit::setupRoutes() {
 
   httpServer.on("/api/wifi/scan", HTTP_GET, [this]() {
     touchActivity();
+    if (!isAuthorizedHttp()) return;
     netDiag.setPaused(true);
     if (_apMode) { WiFi.mode(WIFI_AP_STA); delay(60); }
     int n = WiFi.scanNetworks(false, false, false, 180);
@@ -553,8 +674,10 @@ void NetCockpit::setupRoutes() {
 
   static uint32_t s_upBytes = 0;
   static uint32_t s_upStartMs = 0;
+  static bool s_upAuthed = false;
   httpServer.on("/api/speed/up", HTTP_POST, [this]() {
     touchActivity();
+    if (!isAuthorizedHttp()) return;
     uint32_t dt = elapsedMs((uint32_t)millis(), s_upStartMs);
     if (dt > 0 && s_upBytes > 0) {
       float upMbps = ((float)s_upBytes * 8.0f) / ((float)dt * 1000.0f);
@@ -564,12 +687,18 @@ void NetCockpit::setupRoutes() {
   }, [this]() {
     touchActivity();
     HTTPUpload& up = httpServer.upload();
-    if (up.status == UPLOAD_FILE_START) { s_upBytes = 0; s_upStartMs = millis(); }
-    else if (up.status == UPLOAD_FILE_WRITE) { s_upBytes += up.currentSize; }
+    if (up.status == UPLOAD_FILE_START) {
+      s_upAuthed = httpServer.hasHeader("X-Noby-Pin") && checkPin(httpServer.header("X-Noby-Pin").c_str());
+      s_upBytes = 0;
+      s_upStartMs = millis();
+    } else if (up.status == UPLOAD_FILE_WRITE && s_upAuthed) {
+      s_upBytes += up.currentSize;
+    }
   });
 
   httpServer.on("/api/speed/report", HTTP_POST, [this]() {
     touchActivity();
+    if (!isAuthorizedHttp()) return;
     float dl = httpServer.hasArg("dl") ? httpServer.arg("dl").toFloat() : -1.0f;
     float ul = httpServer.hasArg("ul") ? httpServer.arg("ul").toFloat() : -1.0f;
     netDiag.setLanSpeedResult(dl, ul);
@@ -578,6 +707,7 @@ void NetCockpit::setupRoutes() {
 
   httpServer.on("/api/backup", HTTP_GET, [this]() {
     touchActivity();
+    if (!isAuthorizedHttp()) return;
     String j = "{\"config\":" + memoryFs.serializeConfigJson(*_cfg)
              + ",\"alarms\":" + memoryFs.serializeAlarmsJson(_alarms)
              + ",\"wifi\":"   + memoryFs.serializeWifiJson(_wifiList, _wifiCount ? *_wifiCount : 0, true)
@@ -588,6 +718,7 @@ void NetCockpit::setupRoutes() {
 
   httpServer.on("/api/restore", HTTP_POST, [this]() {
     touchActivity();
+    if (!isAuthorizedHttp()) return;
     if (!httpServer.hasArg("plain")) { httpServer.send(400, "text/plain", "Bad body"); return; }
     String body = httpServer.arg("plain");
     memoryFs.applyConfigJson(body, *_cfg);

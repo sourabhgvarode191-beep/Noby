@@ -3,12 +3,15 @@
 usb_proxy.py — Network-free Localhost Web Cockpit Bridge over USB (/dev/ttyUSB0)
 Serves the exact NobyOS 3.0 Web UI at http://127.0.0.1:8080/ with zero Wi-Fi/AP needed.
 """
-import json, os, re, select, sys, termios, threading, time
+import hmac, json, os, re, secrets, select, sys, termios, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT_DEV = os.environ.get("NOBY_PORT", "/dev/ttyUSB0")
 BIND_PORT = int(os.environ.get("NOBY_HTTP_PORT", "8080"))
 HERE = os.path.dirname(os.path.abspath(__file__))
+CSRF_TOKEN = secrets.token_urlsafe(24)
+ALLOWED_HOSTS = {"127.0.0.1", "localhost", f"127.0.0.1:{BIND_PORT}", f"localhost:{BIND_PORT}"}
+ALLOWED_ORIGINS = {f"http://127.0.0.1:{BIND_PORT}", f"http://localhost:{BIND_PORT}"}
 
 def load_index_html():
     path = os.path.join(HERE, "web_assets.h")
@@ -17,7 +20,9 @@ def load_index_html():
     m = re.search(r'R"rawliteral\((.*?)\)rawliteral"', txt, re.S)
     if not m:
         return "<h1>NobyOS USB Bridge</h1>"
-    return m.group(1)
+    html = m.group(1)
+    meta = f'<meta name="noby-csrf" content="{CSRF_TOKEN}">'
+    return html.replace("<head>", "<head>\n" + meta, 1)
 
 INDEX_HTML = load_index_html().encode("utf-8")
 
@@ -144,16 +149,41 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length", "0") or "0")
         return self.rfile.read(n).decode("utf-8", "ignore") if n > 0 else ""
 
+    def _check_host(self):
+        host = (self.headers.get("Host") or "").strip().lower()
+        if host not in ALLOWED_HOSTS:
+            self._send_json(403, '{"error":"forbidden host"}')
+            return False
+        return True
+
+    def _check_origin_csrf(self):
+        if not self._check_host():
+            return False
+        origin = (self.headers.get("Origin") or "").strip().lower()
+        if origin and origin not in ALLOWED_ORIGINS:
+            self._send_json(403, '{"error":"forbidden origin"}')
+            return False
+        tok = (self.headers.get("X-Noby-Csrf") or "").strip()
+        if not hmac.compare_digest(tok, CSRF_TOKEN):
+            self._send_json(403, '{"error":"missing or invalid csrf token"}')
+            return False
+        return True
+
     def do_GET(self):
+        if not self._check_host():
+            return
         p = self.path.split("?", 1)[0]
         if p == "/":
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(INDEX_HTML)))
             self.end_headers()
             self.wfile.write(INDEX_HTML)
             return
         if p == "/api/backup":
+            if not self._check_origin_csrf():
+                return
             cfg = BRIDGE.query("get_cfg", timeout=2.0) or "{}"
             alm = BRIDGE.query("get_alarms", timeout=2.0) or "[]"
             wif = BRIDGE.query("get_wifi", timeout=2.0) or "[]"
@@ -185,6 +215,8 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(404, '{"error":"not found"}')
 
     def do_POST(self):
+        if not self._check_origin_csrf():
+            return
         p = self.path.split("?", 1)[0]
         body = self._read_body().replace("\r", " ").replace("\n", " ").strip()
         if p == "/api/cmd":

@@ -95,6 +95,7 @@ struct RobotConfig {
   char        robotName[20];
   char        apSsid[24];
   char        apPass[32];
+  char        authPin[7];         // 6-digit per-device PIN (masked to clients)
   char        pingTarget[48];
   uint8_t     pingIntervalSec;
   char        speedUrl[96];

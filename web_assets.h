@@ -115,6 +115,7 @@ svg.g{width:100%;height:78px;display:block}
 <header>
   <div class="brand"><span id="wsDot" class="dot"></span>Noby</div>
   <div class="hdr-r">
+    <button id="pinBtn" class="chip" style="cursor:pointer;display:none" onclick="promptPin()">PIN</button>
     <span id="hdrBle" class="chip">BLE</span>
     <span id="hdrTime" class="chip">--:-- --</span>
     <span id="hdrCpu" class="chip">240 MHz</span>
@@ -374,7 +375,7 @@ svg.g{width:100%;height:78px;display:block}
       </div>
       <div id="otaMsg" class="mut" style="margin-bottom:10px">Wi-Fi OTA is disabled under huge_app (3 MB) so full BLE + Wi-Fi run together. Flash .bin via USB at http://127.0.0.1:8080.</div>
       <div class="row" style="margin-bottom:0">
-        <a class="btn pill" href="/api/backup" download="noby-backup.json" style="text-decoration:none">Download Backup</a>
+        <button class="btn pill" onclick="downloadBackup()">Download Backup</button>
         <input type="file" id="bakFile" accept=".json" style="flex:1">
         <button class="btn grn" onclick="restoreBackup()">Restore JSON</button>
       </div>
@@ -428,10 +429,53 @@ svg.g{width:100%;height:78px;display:block}
 <div class="toast" id="toast"></div>
 
 <script>
-let ws,cfg=null,wifiList=[],alarms=[],lastLapCount=-1,isLocalUsb=false,joyDragging=false,driveInFlight=false;
+let ws,cfg=null,wifiList=[],alarms=[],lastLapCount=-1,isLocalUsb=false,joyDragging=false,driveInFlight=false,wsAuthed=false;
+const CSRF=(document.querySelector('meta[name="noby-csrf"]')||{}).content||'';
 const DAYS=['SUN','MON','TUE','WED','THU','FRI','SAT'],MONS=['JAN','FEB','MAR','APR','MAY','JUN','JUL','AUG','SEP','OCT','NOV','DEC'];
 const $=id=>document.getElementById(id);
 const toast=m=>{const t=$('toast');t.textContent=m;t.style.display='block';clearTimeout(t._h);t._h=setTimeout(()=>t.style.display='none',2200)};
+const getPin=()=>{try{return sessionStorage.getItem('nobyPin')||'';}catch(_){return '';}};
+const setPin=p=>{try{sessionStorage.setItem('nobyPin',p||'');}catch(_){}};
+function authHeaders(extra){
+  const h=Object.assign({},extra||{});
+  if(isLocalUsb && CSRF) h['X-Noby-Csrf']=CSRF;
+  else if(getPin()) h['X-Noby-Pin']=getPin();
+  return h;
+}
+async function apiFetch(url,opts){
+  opts=Object.assign({},opts||{});
+  opts.headers=authHeaders(opts.headers);
+  const r=await fetch(url,opts);
+  if(r.status===401 && !isLocalUsb){
+    toast('Enter device PIN (shown on OLED AP screen)');
+    promptPin();
+  }
+  return r;
+}
+async function promptPin(){
+  const cur=getPin();
+  const p=prompt('Enter 6-digit Noby PIN (OLED Setup AP / USB boot log):',cur);
+  if(p===null)return;
+  const clean=p.trim();
+  if(!/^\d{6}$/.test(clean)){toast('PIN must be 6 digits');return;}
+  setPin(clean);
+  if(ws && ws.readyState===1) ws.send(JSON.stringify({c:'auth',pin:clean}));
+  try{
+    const r=await fetch('/api/auth/check',{method:'POST',headers:{'X-Noby-Pin':clean}});
+    if(r.ok){toast('PIN accepted');if($('pinBtn'))$('pinBtn').textContent='PIN ✓';}
+    else toast(r.status===429?'Too many tries — wait 15s':'Invalid PIN');
+  }catch(_){}
+}
+async function downloadBackup(){
+  const r=await apiFetch('/api/backup');
+  if(!r.ok){toast('Backup failed');return;}
+  const blob=await r.blob();
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(blob);
+  a.download='noby-backup.json';
+  a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+}
 
 document.querySelectorAll('nav button').forEach(b=>{
   b.onclick=()=>{
@@ -457,16 +501,16 @@ function fmtSpd(mbps){
 }
 
 function sendWs(o){
-  if(ws && ws.readyState===1) ws.send(JSON.stringify(o));
-  else fetch('/api/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(o)}).catch(()=>{});
+  if(ws && ws.readyState===1 && wsAuthed) ws.send(JSON.stringify(o));
+  else apiFetch('/api/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(o)}).catch(()=>{});
 }
 
 function connectWs(){
   isLocalUsb=(location.hostname==='127.0.0.1'||location.hostname==='localhost');
-  if(!isLocalUsb && $('otaRow')){
-    $('otaRow').style.display='none';
-  }
+  if(!isLocalUsb && $('otaRow')) $('otaRow').style.display='none';
+  if(!isLocalUsb && $('pinBtn')) $('pinBtn').style.display='inline-block';
   if(isLocalUsb){
+    wsAuthed=true;
     const poll=()=>{
       if(joyDragging) return;
       fetch('/api/status').then(r=>r.json()).then(d=>{$('wsDot').classList.add('ok');applySnap(d);}).catch(()=>$('wsDot').classList.remove('ok'));
@@ -474,9 +518,27 @@ function connectWs(){
     poll(); setInterval(poll,850); setInterval(()=>{if(!joyDragging)loadHistory();},4500); return;
   }
   ws=new WebSocket(`ws://${location.hostname}:81/`);
-  ws.onopen=()=>{$('wsDot').classList.add('ok');loadHistory();};
-  ws.onclose=()=>{$('wsDot').classList.remove('ok');setTimeout(connectWs,1800);};
-  ws.onmessage=e=>{try{applySnap(JSON.parse(e.data));}catch(_){}};
+  ws.onopen=()=>{
+    wsAuthed=false;
+    $('wsDot').classList.add('ok');
+    const pin=getPin();
+    if(pin) ws.send(JSON.stringify({c:'auth',pin}));
+    else if($('pinBtn')) $('pinBtn').textContent='PIN !';
+    loadHistory();
+  };
+  ws.onclose=()=>{wsAuthed=false;$('wsDot').classList.remove('ok');setTimeout(connectWs,1800);};
+  ws.onmessage=e=>{
+    try{
+      const d=JSON.parse(e.data);
+      if(typeof d.auth==='boolean'){
+        wsAuthed=d.auth;
+        if($('pinBtn')) $('pinBtn').textContent=d.auth?'PIN ✓':'PIN !';
+        if(!d.auth) toast('WS auth failed — check PIN');
+        return;
+      }
+      applySnap(d);
+    }catch(_){}
+  };
   setInterval(()=>{if(!joyDragging)loadHistory();},4500);
 }
 
@@ -593,12 +655,12 @@ function renderWifi(){
 function addWifiRow(){if(wifiList.length>=16)return toast('Max 16 networks');wifiList.push({ssid:'',pass:''});renderWifi();}
 async function saveWifi(){
   const clean=wifiList.filter(w=>w.ssid&&w.ssid.trim());
-  const r=await fetch('/api/wifi',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(clean)});
+  const r=await apiFetch('/api/wifi',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(clean)});
   if(r.ok){toast('Saved '+clean.length+' network(s)');await loadWifi();}
 }
 
 async function patchCfg(obj,msg){
-  const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(obj)});
+  const r=await apiFetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(obj)});
   if(r.ok){toast(msg||'Saved');await loadCfg();}
 }
 function saveClockCfg(){patchCfg({ntpServer:$('ntpSrv').value.trim(),tzOffsetSec:Number($('tzOff').value)},'Clock saved');sendWs({c:'ntp'});}
@@ -626,7 +688,7 @@ function saveSys(){
 async function restoreBackup(){
   const f=$('bakFile').files[0]; if(!f)return toast('Pick a backup .json');
   const txt=await f.text();
-  const r=await fetch('/api/restore',{method:'POST',headers:{'Content-Type':'application/json'},body:txt});
+  const r=await apiFetch('/api/restore',{method:'POST',headers:{'Content-Type':'application/json'},body:txt});
   if(r.ok){toast('Backup restored!');await loadCfg();await loadAlarms();}
   else toast('Restore failed');
 }
@@ -637,7 +699,7 @@ async function restoreBackup(){
 
 async function scanWifi(){
   $('scanRes').innerHTML='<span class="mut">Scanning...</span>';
-  const list=await (await fetch('/api/wifi/scan')).json();
+  const list=await (await apiFetch('/api/wifi/scan')).json();
   $('scanRes').innerHTML=list.map(n=>`<button class="btn pill" style="margin:2px;font-size:12px" onclick="pickSsid('${n.ssid.replace(/'/g,"")}')">${n.ssid} <span class="mut">${n.rssi}</span></button>`).join(' ');
 }
 function pickSsid(s){
@@ -668,7 +730,7 @@ async function saveAlarms(){
     let h24=(h%12)+(pm?12:0);
     return {enabled:$('ae'+i).checked,hour24:h24,minute:Math.max(0,Math.min(59,Number($('am'+i).value)||0)),daysMask:Number($('ad'+i).value),label:$('al'+i).value.trim()||('Alarm '+(i+1))};
   });
-  const r=await fetch('/api/alarms',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(out)});
+  const r=await apiFetch('/api/alarms',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(out)});
   if(r.ok) toast('Alarms saved');
 }
 
@@ -702,11 +764,11 @@ async function runLanSpeed(){
   const fd=new FormData();
   fd.append('f',new Blob([new Uint8Array(256*1024)]),'t.bin');
   const t1=performance.now();
-  await fetch('/api/speed/up',{method:'POST',body:fd});
+  await apiFetch('/api/speed/up',{method:'POST',body:fd});
   const ul=(256*1024*8)/(((performance.now()-t1)/1000)*1e6);
   $('spUp').textContent='↑ '+fmtSpd(ul);
   $('spStat').textContent='LAN Done';
-  await fetch(`/api/speed/report?dl=${dl.toFixed(2)}&ul=${ul.toFixed(2)}`,{method:'POST'});
+  await apiFetch(`/api/speed/report?dl=${dl.toFixed(2)}&ul=${ul.toFixed(2)}`,{method:'POST'});
   loadHistory();
   toast(`↓ ${fmtSpd(dl)}  ↑ ${fmtSpd(ul)}`);
 }
@@ -716,17 +778,17 @@ function uploadOta(){
   const f=$('otaFile').files[0]; if(!f)return toast('Select a .bin file');
   const fd=new FormData(); fd.append('update',f);
   $('otaMsg').textContent='Uploading...';
-  fetch('/api/ota',{method:'POST',body:fd}).then(r=>r.text()).then(t=>{$('otaMsg').textContent=t;toast(t);});
+  apiFetch('/api/ota',{method:'POST',body:fd}).then(r=>r.text()).then(t=>{$('otaMsg').textContent=t;toast(t);});
 }
 
 (()=>{
   const joy=$('joy'),knob=$('knob'),R=73;
   let lastSend=0,pending=null,lastX=0,lastY=0,keepTimer=null,trailTimer=null,activePtrId=null;
   function pushDrive(x,y){
-    if(ws && ws.readyState===1){ws.send(JSON.stringify({c:'drive',x,y}));return;}
+    if(ws && ws.readyState===1 && wsAuthed){ws.send(JSON.stringify({c:'drive',x,y}));return;}
     if(driveInFlight){pending={x,y};return;}
     driveInFlight=true;
-    fetch('/api/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({c:'drive',x,y})})
+    apiFetch('/api/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({c:'drive',x,y})})
       .catch(()=>{})
       .finally(()=>{driveInFlight=false;if(pending&&joyDragging){const p=pending;pending=null;pushDrive(p.x,p.y);}});
   }

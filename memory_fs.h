@@ -48,6 +48,10 @@ public:
 
   static String jsonEscape(const char* s);
   static bool   isValidJson(const char* s);
+  static bool   isValidPin(const char* s);
+  static bool   constTimeEq(const char* a, const char* b);
+  static void   generateRandomPin(char out[7]);
+  static void   generateRandomApPass(char out[11]);
 
 private:
   bool _mounted = false;

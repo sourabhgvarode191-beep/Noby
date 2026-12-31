@@ -3,6 +3,7 @@
 #include <BLEServer.h>
 #include <BLEUtils.h>
 #include <BLE2902.h>
+#include <BLESecurity.h>
 #include <esp_bt.h>
 #include <string.h>
 #include <stdlib.h>
@@ -81,17 +82,29 @@ void BleCtrl::setEnabled(bool en) {
       esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT);
       const char* name = (_cfg && _cfg->robotName[0]) ? _cfg->robotName : DEFAULT_ROBOT_NAME;
       BLEDevice::init(name);
+
+      // Require authenticated MITM pairing using the per-device 6-digit PIN
+      uint32_t pinNum = (_cfg && _cfg->authPin[0]) ? (uint32_t)strtoul(_cfg->authPin, nullptr, 10) : 0;
+      BLESecurity::setAuthenticationMode(true, true, true);
+      BLESecurity::setCapability(ESP_IO_CAP_OUT);
+      BLESecurity::setPassKey(true, pinNum);
+      BLESecurity::setForceAuthentication(true);
+
       gBleServer = BLEDevice::createServer();
       gBleServer->setCallbacks(new NobyServerCb());
 
       BLEService* svc = gBleServer->createService(BLE_NUS_SERVICE_UUID);
       gTxChar = svc->createCharacteristic(BLE_NUS_TX_UUID, BLECharacteristic::PROPERTY_NOTIFY);
-      gTxChar->addDescriptor(new BLE2902());
+      gTxChar->setAccessPermissions(ESP_GATT_PERM_READ_ENC_MITM);
+      BLE2902* cccd = new BLE2902();
+      cccd->setAccessPermissions(ESP_GATT_PERM_READ_ENC_MITM | ESP_GATT_PERM_WRITE_ENC_MITM);
+      gTxChar->addDescriptor(cccd);
 
       gRxChar = svc->createCharacteristic(
         BLE_NUS_RX_UUID,
         BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR
       );
+      gRxChar->setAccessPermissions(ESP_GATT_PERM_WRITE_ENC_MITM);
       gRxChar->setCallbacks(new NobyRxCb());
       svc->start();
 
@@ -105,16 +118,24 @@ void BleCtrl::setEnabled(bool en) {
     BLEDevice::startAdvertising();
     Serial.println("[BLE] Always-on BLE NUS advertising as 'Noby'");
   } else {
+    _restartAdv = false;
     if (_initialized) {
       BLEDevice::getAdvertising()->stop();
-      Serial.println("[BLE] Advertising paused");
+      if (_connected && gBleServer) {
+        gBleServer->disconnect(gBleServer->getConnId());
+      }
+      Serial.println("[BLE] Disabled (advertising stopped, client disconnected)");
     }
   }
 }
 
 void BleCtrl::shutdownForSleep() {
+  _restartAdv = false;
   if (_initialized) {
     BLEDevice::getAdvertising()->stop();
+    if (_connected && gBleServer) {
+      gBleServer->disconnect(gBleServer->getConnId());
+    }
   }
 }
 

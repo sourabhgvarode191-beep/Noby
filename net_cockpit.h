@@ -51,11 +51,18 @@ private:
   void setupRoutes();
   void startCandidate(int pos);
   void sendCmd(const CommandMsg& cmd);
-  void handleWsCommand(const char* json);
+  void handleWsCommand(const char* json, int clientIdx = -1);
+  bool checkPin(const char* supplied);
+  bool isAuthorizedHttp();
   void pollWebSockets();
   void broadcastTelemetry(const RobotSnapshot& snap);
   String buildStatusJson(const RobotSnapshot& snap);
   void touchActivity() { _lastHttpActivityMs = millis(); }
+
+  bool     _wsAuthed[MAX_WS_CLIENTS] = {};
+  uint8_t  _wsAuthFails[MAX_WS_CLIENTS] = {};
+  uint8_t  _authFailCount = 0;
+  uint32_t _authLockUntilMs = 0;
 };
 
 extern NetCockpit netCockpit;

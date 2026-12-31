@@ -534,6 +534,7 @@ void setup() {
 
   memoryFs.begin();
   memoryFs.loadConfig(gConfig);
+  Serial.printf("[SEC] Device PIN: %s | Setup AP Pass: %s\n", gConfig.authPin, gConfig.apPass);
   memoryFs.loadAlarms(gAlarms);
   gWifiCount = memoryFs.loadWifiList(gWifiList, MAX_WIFI_PROFILES);
 

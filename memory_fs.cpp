@@ -2,6 +2,9 @@
 #include <LittleFS.h>
 #include <string.h>
 #include <stdlib.h>
+#ifdef ESP32
+#include <esp_system.h>
+#endif
 
 MemoryFs memoryFs;
 
@@ -167,6 +170,43 @@ bool MemoryFs::isValidJson(const char* s) {
   return *p == '\0';
 }
 
+bool MemoryFs::isValidPin(const char* s) {
+  if (!s || strlen(s) != 6) return false;
+  for (int i = 0; i < 6; i++) {
+    if (s[i] < '0' || s[i] > '9') return false;
+  }
+  return true;
+}
+
+bool MemoryFs::constTimeEq(const char* a, const char* b) {
+  if (!a || !b) return false;
+  size_t la = strlen(a), lb = strlen(b);
+  if (la == 0 || la != lb) return false;
+  uint8_t diff = 0;
+  for (size_t i = 0; i < la; i++) diff |= (uint8_t)(a[i] ^ b[i]);
+  return diff == 0;
+}
+
+static uint32_t nobyRandU32() {
+#ifdef ESP32
+  return esp_random();
+#else
+  return (uint32_t)rand();
+#endif
+}
+
+void MemoryFs::generateRandomPin(char out[7]) {
+  for (int i = 0; i < 6; i++) out[i] = (char)('0' + (nobyRandU32() % 10));
+  out[6] = '\0';
+}
+
+void MemoryFs::generateRandomApPass(char out[11]) {
+  static const char ALPH[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  const size_t n = sizeof(ALPH) - 1;
+  for (int i = 0; i < 10; i++) out[i] = ALPH[nobyRandU32() % n];
+  out[10] = '\0';
+}
+
 String MemoryFs::jsonEscape(const char* s) {
   String out;
   out.reserve(strlen(s) + 8);
@@ -207,7 +247,8 @@ void MemoryFs::loadDefaultConfig(RobotConfig& cfg) {
   memset(&cfg, 0, sizeof(cfg));
   strlcpy(cfg.robotName, DEFAULT_ROBOT_NAME, sizeof(cfg.robotName));
   strlcpy(cfg.apSsid, DEFAULT_AP_SSID, sizeof(cfg.apSsid));
-  strlcpy(cfg.apPass, DEFAULT_AP_PASS, sizeof(cfg.apPass));
+  generateRandomApPass(cfg.apPass);
+  generateRandomPin(cfg.authPin);
   strlcpy(cfg.pingTarget, DEFAULT_PING_TARGET, sizeof(cfg.pingTarget));
   cfg.pingIntervalSec = DEFAULT_PING_INT_SEC;
   strlcpy(cfg.speedUrl, DEFAULT_SPEED_URL, sizeof(cfg.speedUrl));
@@ -238,7 +279,10 @@ void MemoryFs::loadDefaultConfig(RobotConfig& cfg) {
 
 bool MemoryFs::loadConfig(RobotConfig& cfg) {
   loadDefaultConfig(cfg);
-  if (!_mounted || !LittleFS.exists(PATH_CONFIG_JSON)) return false;
+  if (!_mounted || !LittleFS.exists(PATH_CONFIG_JSON)) {
+    if (_mounted) saveConfig(cfg);
+    return false;
+  }
   File f = LittleFS.open(PATH_CONFIG_JSON, "r");
   if (!f) return false;
   String json = f.readString();
@@ -247,6 +291,7 @@ bool MemoryFs::loadConfig(RobotConfig& cfg) {
   // Migrate pre-3.4 configs cleanly, and migrate pre-35 once to disable roam movement by default
   bool isV34 = (json.indexOf("\"cfgVer\":34") >= 0);
   bool isV35 = (json.indexOf("\"cfgVer\":35") >= 0);
+  bool needSave = false;
   if (!isV34 && !isV35) {
     cfg.sleepTimeoutSec    = 0;
     cfg.pinkLedOnTouch     = true;
@@ -255,11 +300,20 @@ bool MemoryFs::loadConfig(RobotConfig& cfg) {
     cfg.roamMoveEnabled    = false;
     cfg.roamBuzzerEnabled  = false;
     cfg.happyWiggleEnabled = true;
-    saveConfig(cfg);
+    needSave = true;
   } else if (!isV35) {
     cfg.roamMoveEnabled    = false;
-    saveConfig(cfg);
+    needSave = true;
   }
+  if (!isValidPin(cfg.authPin)) {
+    generateRandomPin(cfg.authPin);
+    needSave = true;
+  }
+  if (cfg.apPass[0] == '\0' || strcmp(cfg.apPass, DEFAULT_AP_PASS) == 0) {
+    generateRandomApPass(cfg.apPass);
+    needSave = true;
+  }
+  if (needSave) saveConfig(cfg);
   return ok;
 }
 
@@ -276,6 +330,9 @@ static String buildConfigJson(const RobotConfig& cfg, bool maskApPass) {
   s += "\"apSsid\":\"" + MemoryFs::jsonEscape(cfg.apSsid) + "\",";
   s += "\"apPass\":\"";
   s += maskApPass ? "****" : MemoryFs::jsonEscape(cfg.apPass).c_str();
+  s += "\",";
+  s += "\"authPin\":\"";
+  s += maskApPass ? "****" : MemoryFs::jsonEscape(cfg.authPin).c_str();
   s += "\",";
   s += "\"pingTarget\":\"" + MemoryFs::jsonEscape(cfg.pingTarget) + "\",";
   s += "\"pingIntervalSec\":" + String(cfg.pingIntervalSec) + ",";
@@ -325,6 +382,9 @@ bool MemoryFs::applyConfigJson(const String& json, RobotConfig& cfg) {
   if (getJsonStr(s, "apSsid", tmp, sizeof(cfg.apSsid)) && tmp[0]) strlcpy(cfg.apSsid, tmp, sizeof(cfg.apSsid));
   if (getJsonStr(s, "apPass", tmp, sizeof(cfg.apPass)) && strcmp(tmp, "****") != 0 && strlen(tmp) >= 8) {
     strlcpy(cfg.apPass, tmp, sizeof(cfg.apPass));
+  }
+  if (getJsonStr(s, "authPin", tmp, sizeof(cfg.authPin)) && strcmp(tmp, "****") != 0 && MemoryFs::isValidPin(tmp)) {
+    strlcpy(cfg.authPin, tmp, sizeof(cfg.authPin));
   }
   if (getJsonStr(s, "pingTarget", tmp, sizeof(cfg.pingTarget)) && tmp[0]) strlcpy(cfg.pingTarget, tmp, sizeof(cfg.pingTarget));
   if (getJsonInt(s, "pingIntervalSec", iv)) cfg.pingIntervalSec = (uint8_t)clampI(iv, 2, 60);
